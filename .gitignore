@@ -1,0 +1,11 @@
+﻿__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+db.sqlite3
+.env*
+!.env.example
+media/
+private_creator_identity/
+private_podcast_media/
