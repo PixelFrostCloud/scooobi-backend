@@ -485,6 +485,7 @@ class StudioSong(models.Model):
     credits = models.JSONField(default=list, blank=True)
     splits = models.JSONField(default=list, blank=True)
     isrc = models.CharField(max_length=20, blank=True)
+    master_owner = models.CharField(max_length=200, blank=True)
     pline = models.CharField(max_length=200, blank=True)
     license = models.CharField(max_length=100, default="All rights reserved")
     rights_confirmed = models.BooleanField(default=False)

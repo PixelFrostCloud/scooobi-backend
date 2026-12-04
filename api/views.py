@@ -1,4 +1,6 @@
 import json
+import logging
+import math
 import mimetypes
 import re
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
@@ -27,6 +29,11 @@ from django.views.decorators.csrf import ensure_csrf_cookie, csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 from django.views.decorators.http import require_http_methods
 
+from hachoir.metadata import extractMetadata
+from hachoir.parser import createParser
+from mutagen import File as MutagenFile
+from mutagen import MutagenError
+
 from .models import (AdminManagedRecord, ModerationReport, UserProfile, AccountSubscription, RedeemCode, RedeemCodeUse, PromotionCode, PromotionRedemption, PlatformSettings, CreatorPayment, CreatorProfile, CreatorFollow,
     SubscriptionPlan, SubscriptionPayment, ListenerPlaylist, ListenerPlaylistEntry, PlaylistCollaborator, PlaylistInvite,
     StudioAlbum, StudioSong, PodcastShow, PodcastEpisode, ListenerPodcastFollow, ListenerPodcastEpisodeSave, SongMetric, CountedStream, ListenerTrackAffinity, ListenerFollow, ListenerAlbumSave, ListenerLibraryActivity,
@@ -41,6 +48,8 @@ from .recommendations import (
 from .payments import (PaymentProviderError, decimal_amount_matches, flutterwave_configured, iotec_configured,
     flutterwave_bank_transfer_supported, start_flutterwave_checkout, start_iotec_collection,
     check_iotec_collection, verify_flutterwave_transaction)
+
+logger = logging.getLogger(__name__)
 
 
 def _json_body(request):
@@ -1493,6 +1502,61 @@ def _sync_studio_song_media_type(song):
         song.media_type = StudioSong.MediaType.AUDIO
 
 
+_AUDIO_DURATION_ERROR = "We couldn't read the audio duration. Upload a supported audio file and try again."
+_VIDEO_DURATION_ERROR = "We couldn't read the video duration. Upload a supported video file and try again."
+
+
+def _audio_duration_seconds(audio_file):
+    is_uploaded_file = isinstance(audio_file, UploadedFile)
+    try:
+        if is_uploaded_file:
+            audio_file.seek(0)
+        else:
+            audio_file.open()
+        metadata = MutagenFile(audio_file.file)
+        length = getattr(getattr(metadata, "info", None), "length", None)
+        duration = float(length) if length is not None else 0
+        if not math.isfinite(duration) or duration <= 0:
+            logger.warning("Uploaded audio does not contain a readable duration.")
+            return 0
+        return min(math.ceil(duration), 86400)
+    except (MutagenError, OSError, EOFError, TypeError, ValueError, OverflowError) as error:
+        logger.warning("Could not read uploaded audio duration: %s", error)
+        return 0
+    finally:
+        if is_uploaded_file:
+            if not audio_file.closed:
+                audio_file.seek(0)
+        else:
+            audio_file.close()
+
+
+def _video_duration_seconds(video_file):
+    is_uploaded_file = isinstance(video_file, UploadedFile)
+    try:
+        if is_uploaded_file:
+            video_file.seek(0)
+        else:
+            video_file.open()
+        parser = createParser(video_file.file, real_filename=video_file.name)
+        metadata = extractMetadata(parser) if parser else None
+        duration = metadata.get("duration") if metadata else None
+        seconds = duration.total_seconds() if isinstance(duration, timedelta) else float(duration or 0)
+        if not math.isfinite(seconds) or seconds <= 0:
+            logger.warning("Uploaded video does not contain a readable duration.")
+            return 0
+        return min(math.ceil(seconds), 86400)
+    except (OSError, EOFError, TypeError, ValueError, OverflowError) as error:
+        logger.warning("Could not read uploaded video duration: %s", error)
+        return 0
+    finally:
+        if is_uploaded_file:
+            if not video_file.closed:
+                video_file.seek(0)
+        else:
+            video_file.close()
+
+
 def _split_agreement_payload(song):
     history = []
     for agreement in song.split_agreements.all():
@@ -1568,6 +1632,15 @@ def _song_review_issues(song, effective_date, require_effective=True):
     ]
     agreement = max(agreements, key=lambda item: (item.effective_from, item.version), default=None)
     if not agreement:
+        solo_agreements = [
+            item for item in song.split_agreements.all()
+            if item.status == StudioSplitAgreement.Status.ACTIVE
+            and item.effective_from
+            and item.effective_from > effective_date
+            and _is_solo_owner_agreement(song, list(item.shares.all()))
+        ]
+        agreement = max(solo_agreements, key=lambda item: (item.effective_from, item.version), default=None)
+    if not agreement:
         issues.append(f"No accepted 100% split agreement is effective on {effective_date.isoformat()}.")
     else:
         shares = list(agreement.shares.all())
@@ -1579,6 +1652,15 @@ def _song_review_issues(song, effective_date, require_effective=True):
         if not any(share.recipient_id == song.creator_id for share in shares):
             issues.append("The song owner must be included in the split agreement.")
     return issues
+
+
+def _is_solo_owner_agreement(song, shares):
+    return (
+        len(shares) == 1
+        and shares[0].recipient_id == song.creator_id
+        and shares[0].percentage == Decimal("100.00")
+        and shares[0].accepted_at is not None
+    )
 
 
 def _song_review_date(song):
@@ -1596,7 +1678,7 @@ def _song_payload(song, private=False):
         "audioName": song.audio_file.name.rsplit("/", 1)[-1] if song.audio_file else "", "videoName": song.video_file.name.rsplit("/", 1)[-1] if song.video_file else "",
         "duration": song.audio_duration, "videoDuration": song.video_duration, "offset": song.video_offset, "aligned": song.aligned,
         "mediaType": song.media_type,
-        "lyrics": song.lyrics, "credits": song.credits, "splits": song.splits, "isrc": song.isrc, "owner": song.creator.artist_name,
+        "lyrics": song.lyrics, "credits": song.credits, "splits": song.splits, "isrc": song.isrc, "owner": song.master_owner or song.creator.artist_name,
         "pline": song.pline, "license": song.license, "rightsConfirmed": song.rights_confirmed,
         "review": song.review_status if song.review_status != "draft" else "none", "reviewNote": song.review_note,
         "takedown": song.takedown, "albumId": str(song.albums.first().id) if song.albums.exists() else None, "radio": song.radio_enabled, "tags": song.tags,
@@ -1951,8 +2033,18 @@ def studio_upload(request):
     title = str(request.POST.get("title", "Untitled song")).strip()[:120] or "Untitled song"
     try: duration=max(0,min(int(request.POST.get("duration",0)),86400))
     except (TypeError,ValueError): duration=0
+    audio_duration = duration if audio else 0
+    if audio and audio_duration <= 0:
+        audio_duration = _audio_duration_seconds(audio)
+        if audio_duration <= 0:
+            return JsonResponse({"error": _AUDIO_DURATION_ERROR}, status=400)
+    video_duration = duration if video else 0
+    if video and video_duration <= 0:
+        video_duration = _video_duration_seconds(video)
+        if video_duration <= 0:
+            return JsonResponse({"error": _VIDEO_DURATION_ERROR}, status=400)
     song = StudioSong.objects.create(creator=profile, title=title, audio_file=audio, video_file=video,
-        audio_duration=duration if audio else 0,video_duration=duration if video else 0,
+        audio_duration=audio_duration,video_duration=video_duration,
         review_status=StudioSong.Review.DRAFT, rights_confirmed=False)
     _sync_studio_song_media_type(song)
     song.save(update_fields=["media_type"])
@@ -1985,13 +2077,19 @@ def studio_song_media(request, song_id):
     if not (media.content_type or "").startswith(expected): return JsonResponse({"error":f"The selected file must use a {kind} format."},status=400)
     settings=PlatformSettings.current()
     if media.size>settings.max_upload_mb*1024*1024: return JsonResponse({"error":f"The file must be smaller than {settings.max_upload_mb} MB."},status=413)
+    try: duration=max(0,min(int(request.POST.get("duration",0)),86400))
+    except (TypeError,ValueError): duration=0
+    if kind=="audio" and duration<=0:
+        duration=_audio_duration_seconds(media)
+        if duration<=0: return JsonResponse({"error":_AUDIO_DURATION_ERROR},status=400)
+    elif kind=="video" and duration<=0:
+        duration=_video_duration_seconds(media)
+        if duration<=0: return JsonResponse({"error":_VIDEO_DURATION_ERROR},status=400)
     field=song.audio_file if kind=="audio" else song.video_file if kind=="video" else song.cover
     if field: field.delete(save=False)
     if kind=="audio": song.audio_file=media
     elif kind=="video": song.video_file=media
     else: song.cover=media
-    try: duration=max(0,min(int(request.POST.get("duration",0)),86400))
-    except (TypeError,ValueError): duration=0
     if kind=="audio": song.audio_duration=duration; song.aligned=False
     elif kind=="video": song.video_duration=duration; song.aligned=False
     _sync_studio_song_media_type(song)
@@ -2003,11 +2101,15 @@ def studio_song_media(request, song_id):
 def _activate_split_agreement(agreement):
     song = StudioSong.objects.select_for_update().get(pk=agreement.song_id)
     tomorrow = timezone.localdate() + timedelta(days=1)
+    shares = list(agreement.shares.select_for_update())
+    owner_only = _is_solo_owner_agreement(song, shares)
     current = StudioSplitAgreement.objects.select_for_update().filter(
         song=song,
         status=StudioSplitAgreement.Status.ACTIVE,
     ).order_by("-effective_from", "-version").first()
-    effective_from = max(tomorrow, current.effective_from) if current and current.effective_from else tomorrow
+    effective_from = timezone.localdate() if owner_only else (
+        max(tomorrow, current.effective_from) if current and current.effective_from else tomorrow
+    )
     StudioSplitAgreement.objects.filter(
         song=song,
         status=StudioSplitAgreement.Status.ACTIVE,
@@ -2235,7 +2337,7 @@ def studio_song_update(request, song_id):
     if not isinstance(data, dict): return JsonResponse({"error": "Invalid request body."}, status=400)
     if "splits" in data:
         return JsonResponse({"error": "Use the split proposal flow so each rights holder can accept their share."}, status=400)
-    fields = {"title": ("title", 120), "desc": ("description", 1200), "background": ("background", 3000), "genre": ("genre",64), "language": ("language",64), "explicit": ("explicit",None), "isrc": ("isrc",20), "pline": ("pline",200), "license": ("license",100), "rightsConfirmed": ("rights_confirmed",None), "radio": ("radio_enabled",None), "lyrics": ("lyrics",None), "credits": ("credits",None), "tags": ("tags",None), "offset": ("offset",None), "aligned": ("aligned",None)}
+    fields = {"title": ("title", 120), "desc": ("description", 1200), "background": ("background", 3000), "genre": ("genre",64), "language": ("language",64), "explicit": ("explicit",None), "isrc": ("isrc",20), "owner": ("master_owner",200), "pline": ("pline",200), "license": ("license",100), "rightsConfirmed": ("rights_confirmed",None), "radio": ("radio_enabled",None), "lyrics": ("lyrics",None), "credits": ("credits",None), "tags": ("tags",None), "offset": ("offset",None), "aligned": ("aligned",None)}
     for source, (target, maxlen) in fields.items():
         if source in data:
             value = data[source]
@@ -2336,6 +2438,19 @@ def studio_submit(request, song_id):
     if not song.audio_file and not song.video_file:
         return JsonResponse({"error": "Upload an audio or video file before submitting."}, status=400)
     if not song.rights_confirmed: return JsonResponse({"error": "Confirm your rights before submitting for review."}, status=400)
+    duration_fields = []
+    if song.audio_file and song.audio_duration <= 0:
+        song.audio_duration = _audio_duration_seconds(song.audio_file)
+        if song.audio_duration <= 0:
+            return JsonResponse({"error": _AUDIO_DURATION_ERROR}, status=400)
+        duration_fields.append("audio_duration")
+    if song.video_file and song.video_duration <= 0:
+        song.video_duration = _video_duration_seconds(song.video_file)
+        if song.video_duration <= 0:
+            return JsonResponse({"error": _VIDEO_DURATION_ERROR}, status=400)
+        duration_fields.append("video_duration")
+    if duration_fields:
+        song.save(update_fields=(*duration_fields, "updated_at"))
     schedule = None
     if visibility == "scheduled":
         schedule = parse_datetime(str(data.get("publishAt", "")))

@@ -1,9 +1,12 @@
+from io import BytesIO
 import json
+import struct
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import uuid4
+import wave
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
@@ -1696,6 +1699,234 @@ class PersonalizedMixTests(TestCase):
         self.assertEqual(reasons[f"b_{self.first_song.pk}"], "Similar to videos you watched")
 
 
+class StudioMediaDurationTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.owner = user_model.objects.create_user(
+            username="audio-creator",
+            email="audio-creator@example.com",
+            password="test-pass-123",
+        )
+        payment = CreatorPayment.objects.create(
+            user=self.owner,
+            method=CreatorPayment.Method.MTN,
+            amount_ugx=50000,
+            reference="AUDIO-DURATION-TEST",
+        )
+        self.creator = CreatorProfile.objects.create(
+            user=self.owner,
+            payment=payment,
+            artist_name="Audio Creator",
+        )
+        self.client.force_login(self.owner)
+
+    @staticmethod
+    def _audio_file(seconds=3):
+        content = BytesIO()
+        with wave.open(content, "wb") as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(8000)
+            audio.writeframes(b"\x00\x00" * 8000 * seconds)
+        return SimpleUploadedFile(
+            "duration-test.wav",
+            content.getvalue(),
+            content_type="audio/wav",
+        )
+
+    @staticmethod
+    def _video_file(seconds=3):
+        def size_vint(size):
+            for width in range(1, 9):
+                if size < (1 << (7 * width)) - 1:
+                    return ((1 << (7 * width)) | size).to_bytes(width, "big")
+            raise ValueError("Video metadata element is too large.")
+
+        def element(identifier, content):
+            return identifier + size_vint(len(content)) + content
+
+        header = b"".join((
+            element(b"\x42\x86", b"\x01"),
+            element(b"\x42\xf7", b"\x01"),
+            element(b"\x42\xf2", b"\x04"),
+            element(b"\x42\xf3", b"\x08"),
+            element(b"\x42\x82", b"webm"),
+            element(b"\x42\x87", b"\x02"),
+            element(b"\x42\x85", b"\x02"),
+        ))
+        info = (
+            element(b"\x2a\xd7\xb1", (1_000_000).to_bytes(3, "big"))
+            + element(b"\x44\x89", struct.pack(">d", seconds * 1000.0))
+        )
+        content = element(b"\x1a\x45\xdf\xa3", header) + element(
+            b"\x18\x53\x80\x67",
+            element(b"\x15\x49\xa9\x66", info),
+        )
+        return SimpleUploadedFile(
+            "duration-test.webm",
+            content,
+            content_type="video/webm",
+        )
+
+    def test_upload_detects_audio_duration_when_client_sends_zero(self):
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            response = self.client.post(
+                "/api/studio/uploads/",
+                {
+                    "title": "Duration test",
+                    "audio": self._audio_file(),
+                    "duration": "0",
+                },
+            )
+
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()["song"]["duration"], 3)
+
+    def test_submit_recovers_duration_for_an_existing_upload(self):
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            song = StudioSong.objects.create(
+                creator=self.creator,
+                title="Duration test",
+                genre="Afrobeats",
+                language="English",
+                audio_file=self._audio_file(),
+                audio_duration=0,
+                rights_confirmed=True,
+            )
+            response = self.client.post(
+                f"/api/studio/songs/{song.pk}/submit/",
+                data=json.dumps({"visibility": "public"}),
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        song.refresh_from_db()
+        self.assertEqual(song.audio_duration, 3)
+
+    def test_audio_replacement_detects_duration_when_client_sends_zero(self):
+        song = StudioSong.objects.create(creator=self.creator, title="Duration test")
+
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            response = self.client.post(
+                f"/api/studio/songs/{song.pk}/media/",
+                {
+                    "kind": "audio",
+                    "file": self._audio_file(),
+                    "duration": "0",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["song"]["duration"], 3)
+
+    def test_unreadable_audio_replacement_keeps_existing_file(self):
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            song = StudioSong.objects.create(
+                creator=self.creator,
+                title="Duration test",
+                audio_file=self._audio_file(),
+                audio_duration=3,
+            )
+            previous_file = song.audio_file.name
+            response = self.client.post(
+                f"/api/studio/songs/{song.pk}/media/",
+                {
+                    "kind": "audio",
+                    "file": SimpleUploadedFile(
+                        "invalid.mp3",
+                        b"not valid audio metadata",
+                        content_type="audio/mpeg",
+                    ),
+                    "duration": "0",
+                },
+            )
+            song.refresh_from_db()
+            self.assertTrue(song.audio_file.storage.exists(previous_file))
+
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(song.audio_duration, 3)
+
+    def test_video_upload_detects_duration_when_client_sends_zero(self):
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            response = self.client.post(
+                "/api/studio/uploads/",
+                {
+                    "title": "Video duration test",
+                    "video": self._video_file(),
+                    "duration": "0",
+                },
+            )
+
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()["song"]["videoDuration"], 3)
+
+    def test_submit_recovers_duration_for_an_existing_video(self):
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            song = StudioSong.objects.create(
+                creator=self.creator,
+                title="Video duration test",
+                genre="Afrobeats",
+                language="English",
+                video_file=self._video_file(),
+                video_duration=0,
+                media_type=StudioSong.MediaType.VIDEO,
+                rights_confirmed=True,
+            )
+            response = self.client.post(
+                f"/api/studio/songs/{song.pk}/submit/",
+                data=json.dumps({"visibility": "public"}),
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        song.refresh_from_db()
+        self.assertEqual(song.video_duration, 3)
+
+    def test_video_replacement_detects_duration_when_client_sends_zero(self):
+        song = StudioSong.objects.create(creator=self.creator, title="Video duration test")
+
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            response = self.client.post(
+                f"/api/studio/songs/{song.pk}/media/",
+                {
+                    "kind": "video",
+                    "file": self._video_file(),
+                    "duration": "0",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["song"]["videoDuration"], 3)
+
+    def test_unreadable_video_replacement_keeps_existing_file(self):
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            song = StudioSong.objects.create(
+                creator=self.creator,
+                title="Video duration test",
+                video_file=self._video_file(),
+                video_duration=3,
+                media_type=StudioSong.MediaType.VIDEO,
+            )
+            previous_file = song.video_file.name
+            response = self.client.post(
+                f"/api/studio/songs/{song.pk}/media/",
+                {
+                    "kind": "video",
+                    "file": SimpleUploadedFile(
+                        "invalid.webm",
+                        b"not valid video metadata",
+                        content_type="video/webm",
+                    ),
+                    "duration": "0",
+                },
+            )
+            song.refresh_from_db()
+            self.assertTrue(song.video_file.storage.exists(previous_file))
+
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(song.video_duration, 3)
+
+
 class StudioSongUpdateTests(TestCase):
     def setUp(self):
         user_model = get_user_model()
@@ -1734,6 +1965,17 @@ class StudioSongUpdateTests(TestCase):
         self.assertEqual(self.song.lyrics[0]["l"], "Saved lyric")
         self.assertEqual(self.song.visibility, StudioSong.Visibility.PUBLIC)
         self.assertEqual(self.song.review_status, StudioSong.Review.APPROVED)
+
+    def test_master_recording_owner_is_persisted_and_returned(self):
+        response = self.client.post(
+            f"/api/studio/songs/{self.song.pk}/",
+            data=json.dumps({"owner": "SLB Records"}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.song.refresh_from_db()
+        self.assertEqual(self.song.master_owner, "SLB Records")
+        self.assertEqual(response.json()["song"]["owner"], "SLB Records")
 
     def test_approved_song_resubmission_does_not_restart_review(self):
         response = self.client.post(
@@ -1832,6 +2074,20 @@ class StudioSplitPayoutTests(TestCase):
         )
         self.assertEqual(missing_account.status_code, 400)
         self.assertEqual(StudioSplitAgreement.objects.count(), 0)
+
+    def test_solo_split_is_effective_immediately(self):
+        response = self.client.post(
+            f"/api/studio/songs/{self.song.pk}/splits/",
+            data=json.dumps({"splits": [
+                {"isOwner": True, "role": "Performer", "pct": 100},
+            ]}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.content)
+        agreement = StudioSplitAgreement.objects.get(song=self.song)
+        self.assertEqual(agreement.status, StudioSplitAgreement.Status.ACTIVE)
+        self.assertEqual(agreement.effective_from, timezone.localdate())
 
     def test_collaborator_must_configure_their_own_payout_number_before_accepting(self):
         self.assertEqual(self.propose().status_code, 201)
@@ -2221,6 +2477,25 @@ class AdminLiveCatalogTests(TestCase):
         song.refresh_from_db()
         self.assertEqual(song.review_status, StudioSong.Review.REJECTED)
         self.assertIsNotNone(song.reviewed_at)
+
+    def test_future_effective_solo_split_does_not_block_admin_readiness(self):
+        creator = self._creator("Solo Review Artist")
+        song = self._pending_review_song(creator)
+        agreement = StudioSplitAgreement.objects.get(song=song)
+        agreement.effective_from = timezone.localdate() + timedelta(days=1)
+        agreement.save(update_fields=("effective_from",))
+
+        detail = self.client.get(f"/api/admin/songs/{song.pk}/")
+        approved = self.client.post(
+            f"/api/admin/songs/{song.pk}/review/",
+            data=json.dumps({"decision": "approve"}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(detail.status_code, 200)
+        issues = detail.json()["song"]["reviewIssues"]
+        self.assertFalse(any("split agreement" in issue for issue in issues))
+        self.assertEqual(approved.status_code, 200, approved.content)
 
     def test_admin_approval_publishes_only_a_ready_pending_release(self):
         creator = self._creator("Ready Artist")
