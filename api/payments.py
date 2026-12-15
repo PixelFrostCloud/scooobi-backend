@@ -14,12 +14,25 @@ class PaymentProviderError(Exception):
 
 def _request(url, method="GET", headers=None, body=None):
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    request = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    request_headers = {
+        "Accept": "application/json",
+        "User-Agent": "Scooobi/1.0",
+        **(headers or {}),
+    }
+    request = urllib.request.Request(url, data=data, headers=request_headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=settings.PAYMENT_HTTP_TIMEOUT_SECONDS) as response:
             payload = response.read().decode("utf-8")
             return json.loads(payload) if payload else {}
     except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8")
+            payload = json.loads(body)
+            message = payload.get("message") or payload.get("error")
+            if isinstance(message, str) and message.strip():
+                raise PaymentProviderError(message.strip()) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
         raise PaymentProviderError(f"Payment provider returned an error ({exc.code}).") from exc
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise PaymentProviderError("Could not reach the payment provider. Please try again.") from exc
@@ -49,7 +62,11 @@ def iotec_token():
     form = urllib.parse.urlencode({"client_id": settings.IOTEC_CLIENT_ID,
         "client_secret": settings.IOTEC_CLIENT_SECRET, "grant_type": "client_credentials"}).encode()
     request = urllib.request.Request(settings.IOTEC_AUTH_URL, data=form,
-        headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "User-Agent": "Scooobi/1.0",
+        }, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=settings.PAYMENT_HTTP_TIMEOUT_SECONDS) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -68,6 +85,22 @@ def start_iotec_collection(payment):
         "payer": payment.payer_phone, "payerName": payment.user.first_name or payment.user.get_username(),
         "payerNote": f"Scooobi {payment.plan.name}"[:100], "payeeNote": f"Scooobi {payment.reference}"[:100],
         "amount": payment.amount, "channel": "Api"}
+    response = _request(f"{settings.IOTEC_API_BASE_URL}/collections/collect", "POST",
+        {"Authorization": f"Bearer {iotec_token()}", "Content-Type": "application/json"}, payload)
+    result = response.get("data", response)
+    request_id = result.get("id")
+    if not request_id:
+        raise PaymentProviderError("ioTec Pay did not return a collection request ID.")
+    return {"request_id": str(request_id), "message": str(result.get("statusMessage") or result.get("status") or "Approve the payment prompt on your phone.")}
+
+
+def start_iotec_creator_collection(payment):
+    payload = {"category": "MobileMoney", "currency": "UGX",
+        "walletId": settings.IOTEC_WALLET_ID, "externalId": payment.reference,
+        "payer": payment.payout_number, "payerName": payment.artist_name,
+        "payerNote": f"Scooobi artist registration"[:100],
+        "payeeNote": f"Scooobi {payment.reference}"[:100],
+        "amount": payment.amount_ugx, "channel": "Api"}
     response = _request(f"{settings.IOTEC_API_BASE_URL}/collections/collect", "POST",
         {"Authorization": f"Bearer {iotec_token()}", "Content-Type": "application/json"}, payload)
     result = response.get("data", response)
@@ -99,6 +132,20 @@ def start_flutterwave_checkout(payment, redirect_url):
     return data["link"]
 
 
+def start_flutterwave_creator_checkout(payment, redirect_url):
+    payload = {"tx_ref": payment.reference, "amount": str(payment.amount_ugx), "currency": "UGX",
+        "redirect_url": redirect_url, "payment_options": "card",
+        "customer": {"email": payment.user.email, "name": payment.artist_name},
+        "customizations": {"title": "Scooobi artist registration", "description": "One-time artist registration fee"},
+        "meta": {"scooobi_creator_registration": payment.reference, "scooobi_user": str(payment.user_id)}}
+    response = _request(f"{settings.FLW_API_BASE_URL}/payments", "POST",
+        {"Authorization": f"Bearer {settings.FLW_SECRET_KEY}", "Content-Type": "application/json"}, payload)
+    data = response.get("data", {})
+    if response.get("status") != "success" or not data.get("link"):
+        raise PaymentProviderError("Flutterwave could not create a card checkout link.")
+    return data["link"]
+
+
 def verify_flutterwave_transaction(transaction_id):
     response = _request(f"{settings.FLW_API_BASE_URL}/transactions/{urllib.parse.quote(str(transaction_id))}/verify",
         headers={"Authorization": f"Bearer {settings.FLW_SECRET_KEY}"})
@@ -110,3 +157,13 @@ def decimal_amount_matches(actual, expected):
         return Decimal(str(actual)) >= Decimal(str(expected))
     except Exception:
         return False
+
+
+def iotec_currency_matches(result, expected):
+    actual = str(result.get("currency", "")).upper()
+    if actual == str(expected).upper():
+        return True
+    wallet = result.get("wallet")
+    wallet_name = str(wallet.get("name", "")) if isinstance(wallet, dict) else ""
+    is_mock_wallet = "TEST" in wallet_name.upper() or str(result.get("vendor", "")).lower() == "mock"
+    return actual == "ITX" and is_mock_wallet

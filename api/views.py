@@ -13,7 +13,7 @@ from django.contrib.auth.models import Group
 from django.contrib.auth.hashers import check_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from django.core.validators import validate_email
+from django.core.validators import URLValidator, validate_email
 from django.db import IntegrityError, transaction
 from django.db.models import Q, Sum, Count, F, Prefetch
 from django.utils import timezone
@@ -34,7 +34,7 @@ from hachoir.parser import createParser
 from mutagen import File as MutagenFile
 from mutagen import MutagenError
 
-from .models import (AdminManagedRecord, ModerationReport, UserProfile, AccountSubscription, RedeemCode, RedeemCodeUse, PromotionCode, PromotionRedemption, PlatformSettings, CreatorPayment, CreatorProfile, CreatorFollow,
+from .models import (AdminManagedRecord, ModerationReport, UserProfile, AccountSubscription, RedeemCode, RedeemCodeUse, PromotionCode, PromotionRedemption, PlatformSettings, CreatorPayment, CreatorProfile, CreatorRecordLabel, CreatorFollow,
     SubscriptionPlan, SubscriptionPayment, ListenerPlaylist, ListenerPlaylistEntry, PlaylistCollaborator, PlaylistInvite,
     StudioAlbum, StudioSong, PodcastShow, PodcastEpisode, ListenerPodcastFollow, ListenerPodcastEpisodeSave, SongMetric, CountedStream, ListenerTrackAffinity, ListenerFollow, ListenerAlbumSave, ListenerLibraryActivity,
     ListenerNotification, ListenerSearchCache, ListenerMix, ListenerStreamSession, CreatorPayoutRequest, PlatformActivity,
@@ -45,9 +45,10 @@ from .recommendations import (
     get_listener_recommendations,
     get_recommended_public_playlists,
 )
-from .payments import (PaymentProviderError, decimal_amount_matches, flutterwave_configured, iotec_configured,
-    flutterwave_bank_transfer_supported, start_flutterwave_checkout, start_iotec_collection,
-    check_iotec_collection, verify_flutterwave_transaction)
+from .payments import (PaymentProviderError, decimal_amount_matches, iotec_currency_matches, flutterwave_configured, iotec_configured,
+    flutterwave_bank_transfer_supported, start_flutterwave_checkout, start_flutterwave_creator_checkout,
+    start_iotec_collection, start_iotec_creator_collection, check_iotec_collection,
+    verify_flutterwave_transaction)
 
 logger = logging.getLogger(__name__)
 
@@ -1032,6 +1033,7 @@ def register(request):
     display_name = str(data.get("display_name", "")).strip()
     password = data.get("password", "")
     date_of_birth = data.get("date_of_birth")
+    country = str(data.get("country", "")).strip()
     bio = str(data.get("bio", "")).strip()
     try:
         validate_email(email)
@@ -1066,7 +1068,7 @@ def register(request):
     with transaction.atomic():
         candidate.set_password(password)
         candidate.save()
-        UserProfile.objects.create(user=candidate, date_of_birth=dob, bio=bio[:500])
+        UserProfile.objects.create(user=candidate, date_of_birth=dob, country=country[:80], bio=bio[:500])
     request.session.pop("scooobi_admin_active", None)
     auth_login(request, candidate, backend="django.contrib.auth.backends.ModelBackend")
     _activity("auth.registration",f"{candidate.get_username()} created an account",candidate,candidate)
@@ -1105,6 +1107,10 @@ def _account_payload(user):
     if creator and creator.status == CreatorProfile.Status.ACTIVE and profile.account_type != UserProfile.AccountType.CREATOR:
         profile.account_type = UserProfile.AccountType.CREATOR
         profile.save(update_fields=["account_type"])
+    if creator and creator.status == CreatorProfile.Status.ACTIVE:
+        _ensure_creator_premium(subscription)
+    plan = SubscriptionPlan.objects.filter(name=subscription.plan_name, active=True).first()
+    entitlements = plan.entitlements if plan else FREE_ENTITLEMENTS
     return {"profile": {"display_name": user.first_name or user.get_username(), "email": user.email,
             "username": user.get_username(), "date_of_birth": profile.date_of_birth.isoformat() if profile.date_of_birth else "",
             "country": profile.country, "bio": profile.bio},
@@ -1113,7 +1119,20 @@ def _account_payload(user):
             "release_notifications": profile.release_notifications, "autoplay": profile.autoplay,
             "allow_explicit": profile.allow_explicit, "fade_duration": profile.fade_duration},
         "account_type": profile.account_type, "creator_status": creator.status if creator else None,
-        "plan": subscription.plan_name, "plan_expires_at": subscription.expires_at.isoformat() if subscription.expires_at else None}
+        "plan": subscription.plan_name, "plan_code": plan.code if plan else "",
+        "plan_expires_at": subscription.expires_at.isoformat() if subscription.expires_at else None,
+        "entitlements": entitlements}
+
+
+FREE_ENTITLEMENTS = {
+    "adFree": False,
+    "offlineDownloads": False,
+    "videos": False,
+    "accounts": 1,
+    "duoMix": False,
+    "familyMix": False,
+    "parentalControls": False,
+}
 
 
 @require_GET
@@ -1241,8 +1260,37 @@ def redeem_account_code(request):
 def billing_plans(request):
     plans = SubscriptionPlan.objects.filter(active=True)
     return JsonResponse({"plans": [{"id": p.code, "name": p.name, "amount": p.amount,
-        "currency": p.currency, "period_days": p.period_days, "period": "month" if p.period_days == 30 else f"{p.period_days} days",
-        "features": p.features} for p in plans]})
+        "currency": p.currency, "period_days": p.period_days,
+        "period": "month" if p.period_days == 30 else "2 months" if p.period_days == 60 else f"{p.period_days} days",
+        "features": p.features, "entitlements": p.entitlements} for p in plans]})
+
+
+@require_GET
+def active_ad_campaigns(request):
+    today = timezone.localdate()
+    campaigns = []
+    for record in AdminManagedRecord.objects.filter(category="ads").order_by("-updated_at"):
+        data = record.data
+        if data.get("status") != "active":
+            continue
+        try:
+            start = date.fromisoformat(str(data["start"]))
+            end = date.fromisoformat(str(data["end"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not start <= today <= end:
+            continue
+        campaigns.append({
+            "id": record.record_id,
+            "title": str(data.get("title", "")),
+            "advertiser": str(data.get("advertiser", "")),
+            "body": str(data.get("body", "")),
+            "audioUrl": str(data.get("audioUrl", "")),
+            "imageUrl": str(data.get("imageUrl", "")),
+            "destinationUrl": str(data.get("destinationUrl", "")),
+            "intervalTracks": int(data.get("intervalTracks", 3)),
+        })
+    return JsonResponse({"campaigns": campaigns})
 
 
 def _promotion_quote(plan, code_text):
@@ -1417,7 +1465,7 @@ def billing_checkout(request):
         payment.status = SubscriptionPayment.Status.FAILED
         payment.provider_message = str(exc)[:255]
         payment.save(update_fields=["status", "provider_message", "updated_at"])
-        return JsonResponse({"error": "The payment provider could not start checkout. Please try again."}, status=502)
+        return JsonResponse({"error": str(exc)}, status=502)
 
 
 @require_POST
@@ -1432,7 +1480,7 @@ def billing_payment_status(request, reference):
             state = str(result.get("status", "")).lower()
             if state == "success":
                 valid = (str(result.get("externalId", "")) == str(payment.reference)
-                    and str(result.get("currency", "")).upper() == payment.currency
+                    and iotec_currency_matches(result, payment.currency)
                     and decimal_amount_matches(result.get("amount"), payment.amount))
                 if valid:
                     payment.provider_transaction_id = str(result.get("id", payment.provider_request_id))
@@ -1452,6 +1500,7 @@ def billing_payment_status(request, reference):
     payment.refresh_from_db()
     return JsonResponse({"reference": str(payment.reference), "status": payment.status,
         "message": payment.provider_message, "plan": payment.plan.name,
+        "entitlements": payment.plan.entitlements,
         "expires_at": payment.user.subscription.expires_at.isoformat() if payment.status == SubscriptionPayment.Status.SUCCESS and hasattr(payment.user, "subscription") and payment.user.subscription.expires_at else None})
 
 
@@ -1467,10 +1516,28 @@ def flutterwave_payment_webhook(request):
     event = data.get("data") or {}
     reference = str(event.get("tx_ref", ""))
     transaction_id = event.get("id")
-    payment = SubscriptionPayment.objects.filter(reference=reference, provider=SubscriptionPayment.Provider.FLUTTERWAVE).select_related("plan", "user").first()
-    if payment and transaction_id and payment.status == SubscriptionPayment.Status.PENDING:
-        try: _verify_flutterwave_for_payment(payment, transaction_id)
-        except PaymentProviderError: return HttpResponse(status=503)
+    subscription_payment = None
+    try:
+        subscription_payment = SubscriptionPayment.objects.filter(
+            reference=reference,
+            provider=SubscriptionPayment.Provider.FLUTTERWAVE,
+        ).select_related("plan", "user").first()
+    except ValidationError:
+        subscription_payment = None
+    if subscription_payment and transaction_id and subscription_payment.status == SubscriptionPayment.Status.PENDING:
+        try:
+            _verify_flutterwave_for_payment(subscription_payment, transaction_id)
+        except PaymentProviderError:
+            return HttpResponse(status=503)
+    creator_payment = CreatorPayment.objects.filter(
+        reference=reference,
+        provider="flutterwave",
+    ).first()
+    if creator_payment and transaction_id and creator_payment.status == CreatorPayment.Status.PENDING:
+        try:
+            _verify_flutterwave_for_creator_payment(creator_payment, transaction_id)
+        except PaymentProviderError:
+            return HttpResponse(status=503)
     return HttpResponse(status=200)
 
 
@@ -1697,7 +1764,10 @@ def _song_payload(song, private=False):
 
 
 def _creator_payload(profile):
+    label = getattr(profile, "record_label", None)
     return {"id": profile.pk, "artistName": profile.artist_name, "bio": profile.bio, "country": profile.country,
+        "fullName": profile.full_name, "contactEmail": profile.contact_email, "phone": profile.phone,
+        "address": profile.address, "city": profile.city, "postalCode": profile.postal_code, "taxId": profile.tax_id,
         "payout": profile.payout_number, "feePaidAt": int(profile.payment.completed_at.timestamp()) if profile.payment.completed_at else None,
         "verified": profile.identity_status == CreatorProfile.IdentityStatus.APPROVED, "avatarId": profile.avatar.url if profile.avatar else None,
         "bannerId": profile.banner.url if profile.banner else None, "radioOn": profile.radio_enabled,
@@ -1705,8 +1775,31 @@ def _creator_payload(profile):
         "identitySubmittedAt": profile.identity_submitted_at.isoformat() if profile.identity_submitted_at else None,
         "radioTitle": profile.radio_title, "radioDesc": profile.radio_description,
         "links": {"instagram": profile.instagram, "x": profile.x_url, "youtube": profile.youtube, "website": profile.website},
+        "recordLabel": _creator_record_label_payload(label) if label else None,
         "status": profile.status, "payment": {"provider": profile.payment.provider, "method": profile.payment.method,
         "amount": profile.payment.amount_ugx, "reference": profile.payment.reference, "status": profile.payment.status}}
+
+
+def _creator_record_label_payload(label):
+    if not label:
+        return None
+    return {
+        "id": label.pk,
+        "name": label.name,
+        "legalName": label.legal_name,
+        "registrationNumber": label.registration_number,
+        "taxId": label.tax_id,
+        "country": label.country,
+        "address": label.address,
+        "city": label.city,
+        "postalCode": label.postal_code,
+        "email": label.email,
+        "phone": label.phone,
+        "website": label.website,
+        "description": label.description,
+        "logoId": label.logo.url if label.logo else None,
+        "active": label.active,
+    }
 
 
 def _album_payload(album):
@@ -1868,34 +1961,210 @@ def creator_register(request):
     identity_document = request.FILES.get("identity_document")
     document_error = _validate_creator_identity_document(identity_document)
     if len(artist) < 2 or not country or method not in dict(CreatorPayment.Method.choices):
-        return JsonResponse({"error": "Enter an artist name, country of origin, and supported demo payment method."}, status=400)
+        return JsonResponse({"error": "Enter an artist name, country of origin, and supported payment method."}, status=400)
     if document_error:
         return JsonResponse({"error": document_error}, status=400)
-    if method != CreatorPayment.Method.CARD and not __import__("re").fullmatch(r"(?:\+?256|0)\d{9}", payout.replace(" ", "")):
+    is_mobile = method in (CreatorPayment.Method.MTN, CreatorPayment.Method.AIRTEL)
+    if is_mobile and not __import__("re").fullmatch(r"(?:\+?256|0)\d{9}", payout.replace(" ", "").replace("-", "")):
         return JsonResponse({"error": "Enter a valid Uganda mobile money number."}, status=400)
-    settings = PlatformSettings.current()
-    if not settings.signups_open:
+    if method == CreatorPayment.Method.CARD_DEMO:
+        return JsonResponse({"error": "Choose a live card or mobile money payment method."}, status=400)
+    platform_settings = PlatformSettings.current()
+    if not platform_settings.signups_open:
         return JsonResponse({"error": "Creator registration is currently closed."}, status=403)
     if CreatorProfile.objects.filter(user=request.user).exists():
         return JsonResponse({"error": "This account already has a creator profile."}, status=409)
     if CreatorProfile.objects.filter(artist_name__iexact=artist).exists():
         return JsonResponse({"error": "That artist name is already in use."}, status=409)
     with transaction.atomic():
-        payment = CreatorPayment.objects.create(user=request.user, method=method, amount_ugx=settings.registration_fee_ugx,
-            reference=f"DEMO-{uuid.uuid4().hex[:12].upper()}", payout_number=payout, completed_at=timezone.now())
-        profile = CreatorProfile.objects.create(user=request.user, payment=payment, artist_name=artist, country=country,
-            payout_method=method if method != CreatorPayment.Method.CARD else CreatorPayment.Method.MTN,
-            payout_number=payout, status=CreatorProfile.Status.ACTIVE,
-            identity_status=CreatorProfile.IdentityStatus.PENDING, identity_submitted_at=timezone.now())
-        profile.identity_document.save(f"id-{uuid.uuid4().hex}{_creator_identity_extension(identity_document)}", identity_document, save=True)
-        account_profile, _ = UserProfile.objects.get_or_create(user=request.user)
+        payment = CreatorPayment.objects.create(
+            user=request.user,
+            provider="iotec" if is_mobile else "flutterwave",
+            method=method,
+            amount_ugx=platform_settings.registration_fee_ugx,
+            status=CreatorPayment.Status.PENDING,
+            reference=f"CREATOR-{uuid.uuid4().hex[:20].upper()}",
+            payout_number=payout if is_mobile else "",
+            artist_name=artist,
+            country=country,
+        )
+        payment.identity_document.save(
+            f"id-{uuid.uuid4().hex}{_creator_identity_extension(identity_document)}",
+            identity_document,
+            save=True,
+        )
+    try:
+        if is_mobile:
+            if not iotec_configured():
+                raise PaymentProviderError("Mobile money checkout is not configured yet.")
+            result = start_iotec_creator_collection(payment)
+            payment.provider_request_id = result["request_id"]
+            payment.provider_message = result["message"][:255]
+            payment.save(update_fields=["provider_request_id", "provider_message", "updated_at"])
+            return JsonResponse({
+                "reference": payment.reference,
+                "status": payment.status,
+                "message": payment.provider_message,
+                "provider": "iotec",
+            }, status=201)
+        if not flutterwave_configured():
+            raise PaymentProviderError("Card checkout is not configured yet.")
+        redirect_url = f"{settings.PUBLIC_APP_URL}/studio/join?payment_ref={payment.reference}"
+        checkout_url = start_flutterwave_creator_checkout(payment, redirect_url)
+        payment.checkout_url = checkout_url
+        payment.save(update_fields=["checkout_url", "updated_at"])
+        return JsonResponse({
+            "reference": payment.reference,
+            "status": payment.status,
+            "checkout_url": checkout_url,
+            "provider": "flutterwave",
+        }, status=201)
+    except PaymentProviderError as exc:
+        payment.status = CreatorPayment.Status.FAILED
+        payment.provider_message = str(exc)[:255]
+        payment.save(update_fields=["status", "provider_message", "updated_at"])
+        return JsonResponse({"error": payment.provider_message}, status=502)
+
+
+@require_GET
+def creator_payment_methods(request):
+    mobile_enabled = iotec_configured()
+    card_enabled = flutterwave_configured()
+    return JsonResponse({"methods": [
+        {"id": CreatorPayment.Method.MTN, "name": "MTN Mobile Money", "provider": "ioTec Pay",
+            "enabled": mobile_enabled,
+            "reason": "Approve the payment request on your phone." if mobile_enabled else "Mobile money checkout is not configured yet."},
+        {"id": CreatorPayment.Method.AIRTEL, "name": "Airtel Money", "provider": "ioTec Pay",
+            "enabled": mobile_enabled,
+            "reason": "Approve the payment request on your phone." if mobile_enabled else "Mobile money checkout is not configured yet."},
+        {"id": CreatorPayment.Method.CARD, "name": "Card", "provider": "Flutterwave",
+            "enabled": card_enabled,
+            "reason": "Continue to Flutterwave secure hosted checkout." if card_enabled else "Card checkout is not configured yet."},
+    ]})
+
+
+def _confirm_creator_payment(payment):
+    with transaction.atomic():
+        locked = CreatorPayment.objects.select_for_update().get(pk=payment.pk)
+        if locked.status == CreatorPayment.Status.SUCCEEDED:
+            return CreatorProfile.objects.filter(user=locked.user).first()
+        if locked.status != CreatorPayment.Status.PENDING:
+            return None
+        profile = CreatorProfile.objects.filter(user=locked.user).first()
+        if profile is None:
+            profile = CreatorProfile.objects.create(
+                user=locked.user,
+                payment=locked,
+                artist_name=locked.artist_name,
+                country=locked.country,
+                payout_method=locked.method if locked.method in (
+                    CreatorPayment.Method.MTN,
+                    CreatorPayment.Method.AIRTEL,
+                ) else CreatorPayment.Method.MTN,
+                payout_number=locked.payout_number,
+                status=CreatorProfile.Status.ACTIVE,
+                identity_status=CreatorProfile.IdentityStatus.PENDING,
+                identity_submitted_at=timezone.now(),
+            )
+            if locked.identity_document:
+                locked.identity_document.open("rb")
+                profile.identity_document.save(
+                    locked.identity_document.name,
+                    locked.identity_document,
+                    save=True,
+                )
+                locked.identity_document.close()
+        locked.status = CreatorPayment.Status.SUCCEEDED
+        locked.completed_at = timezone.now()
+        locked.save(update_fields=["status", "completed_at", "updated_at"])
+        account_profile, _ = UserProfile.objects.get_or_create(user=locked.user)
         account_profile.account_type = UserProfile.AccountType.CREATOR
         account_profile.save(update_fields=["account_type"])
-        _activity("creator.registration_paid", f"{artist} completed demo creator registration", request.user, profile,
-            {"payment_reference": payment.reference, "provider": "demo", "amount_ugx": payment.amount_ugx})
-    return JsonResponse({"creator": _creator_payload(profile), "songs": [], "feeUgx": settings.registration_fee_ugx,
-        "rateUgx": settings.stream_rate_ugx, "minPayoutUgx": settings.minimum_payout_ugx,
-        "minStreamSeconds": settings.min_stream_seconds, "uploadsEnabled": settings.uploads_enabled}, status=201)
+        subscription, _ = AccountSubscription.objects.get_or_create(user=locked.user)
+        _ensure_creator_premium(subscription)
+        _activity("creator.registration_paid", f"{locked.artist_name} completed creator registration",
+            locked.user, profile, {"payment_reference": locked.reference,
+                "provider": locked.provider, "amount_ugx": locked.amount_ugx})
+        return profile
+
+
+def _ensure_creator_premium(subscription):
+    now = timezone.now()
+    has_active_plan = subscription.plan_name != "Free" and (
+        subscription.expires_at is None or subscription.expires_at > now
+    )
+    if has_active_plan:
+        return
+    base = subscription.expires_at if subscription.expires_at and subscription.expires_at > now else now
+    subscription.plan_name = "Premium Individual"
+    subscription.expires_at = base + timedelta(days=180)
+    subscription.save(update_fields=["plan_name", "expires_at", "updated_at"])
+
+
+def _verify_flutterwave_for_creator_payment(payment, transaction_id):
+    data = verify_flutterwave_transaction(transaction_id)
+    valid = (
+        data.get("status") == "successful"
+        and str(data.get("tx_ref")) == payment.reference
+        and str(data.get("currency", "")).upper() == "UGX"
+        and decimal_amount_matches(data.get("amount"), payment.amount_ugx)
+    )
+    if valid:
+        payment.provider_transaction_id = str(data.get("id", transaction_id))
+        payment.save(update_fields=["provider_transaction_id", "updated_at"])
+        _confirm_creator_payment(payment)
+    elif data.get("status") in ("failed", "cancelled"):
+        payment.status = CreatorPayment.Status.FAILED
+        payment.provider_message = "Payment was not completed."
+        payment.save(update_fields=["status", "provider_message", "updated_at"])
+    return valid
+
+
+@require_POST
+def creator_payment_status(request, reference):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Log in to check your creator payment."}, status=401)
+    payment = CreatorPayment.objects.filter(reference=reference, user=request.user).first()
+    if not payment:
+        return JsonResponse({"error": "Payment was not found."}, status=404)
+    data = _json_body(request)
+    if payment.status == CreatorPayment.Status.PENDING and payment.provider == "iotec":
+        try:
+            result = check_iotec_collection(payment)
+            state = str(result.get("status", "")).lower()
+            if state == "success":
+                valid = (
+                    str(result.get("externalId", "")) == payment.reference
+                    and iotec_currency_matches(result, "UGX")
+                    and decimal_amount_matches(result.get("amount"), payment.amount_ugx)
+                )
+                if valid:
+                    payment.provider_transaction_id = str(result.get("id", payment.provider_request_id))
+                    payment.save(update_fields=["provider_transaction_id", "updated_at"])
+                    _confirm_creator_payment(payment)
+            elif state in ("failed", "cancelled", "rejected", "rolledback"):
+                payment.status = CreatorPayment.Status.FAILED
+                payment.provider_message = str(result.get("statusMessage") or "Payment was not completed.")[:255]
+                payment.save(update_fields=["status", "provider_message", "updated_at"])
+        except PaymentProviderError:
+            return JsonResponse({"reference": payment.reference, "status": "pending",
+                "message": "The payment provider is still processing this payment."})
+    elif payment.status == CreatorPayment.Status.PENDING and payment.provider == "flutterwave":
+        transaction_id = str(data.get("transaction_id", "")).strip() if isinstance(data, dict) else ""
+        if transaction_id:
+            try:
+                _verify_flutterwave_for_creator_payment(payment, transaction_id)
+            except PaymentProviderError:
+                return JsonResponse({"reference": payment.reference, "status": "pending",
+                    "message": "The payment provider is still processing this payment."})
+    payment.refresh_from_db()
+    creator = None
+    if payment.status == CreatorPayment.Status.SUCCEEDED:
+        profile = CreatorProfile.objects.filter(user=request.user, payment=payment).first()
+        if profile:
+            creator = _creator_payload(profile)
+    return JsonResponse({"reference": payment.reference, "status": payment.status,
+        "message": payment.provider_message, "creator": creator})
 
 
 def _creator_identity_extension(upload):
@@ -1953,25 +2222,67 @@ def studio_profile_update(request):
     if not profile: return JsonResponse({"error":"An active creator account is required."},status=403)
     data=_json_body(request)
     if not isinstance(data,dict): return JsonResponse({"error":"Invalid request body."},status=400)
-    fields={"artistName":("artist_name",100),"bio":("bio",1200),"country":("country",80),"payout":("payout_number",32),
-        "instagram":("instagram",255),"x":("x_url",255),"youtube":("youtube",255),"website":("website",255),
-        "radioOn":("radio_enabled",None),"radioTitle":("radio_title",100),"radioDesc":("radio_description",500)}
+    try:
+        _apply_creator_profile_updates(profile, data)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+    except IntegrityError:
+        return JsonResponse({"error":"That artist name is already in use."},status=409)
+    _activity("creator.profile_updated",f"{profile.artist_name} updated the creator profile",request.user,profile)
+    return JsonResponse({"creator":_creator_payload(profile)})
+
+
+def _apply_creator_profile_updates(profile, data):
+    fields={
+        "artistName":("artist_name",100),
+        "bio":("bio",1200),
+        "country":("country",80),
+        "fullName":("full_name",150),
+        "contactEmail":("contact_email",254),
+        "phone":("phone",32),
+        "address":("address",255),
+        "city":("city",100),
+        "postalCode":("postal_code",20),
+        "taxId":("tax_id",100),
+        "payout":("payout_number",32),
+        "instagram":("instagram",255),
+        "x":("x_url",255),
+        "youtube":("youtube",255),
+        "website":("website",255),
+        "radioOn":("radio_enabled",None),
+        "radioTitle":("radio_title",100),
+        "radioDesc":("radio_description",500),
+    }
     for source,(target,maximum) in fields.items():
-        if source not in data: continue
+        if source not in data:
+            continue
         value=data[source]
-        if maximum and isinstance(value,str): value=value[:maximum]
-        if target=="artist_name" and value.strip():
-            if CreatorProfile.objects.filter(artist_name__iexact=value.strip()).exclude(pk=profile.pk).exists():
-                return JsonResponse({"error":"That artist name is already in use."},status=409)
-            value=value.strip()
+        if not isinstance(value, (str, bool)) and target != "radio_enabled":
+            raise ValueError(f"{source} must be text.")
+        if maximum and isinstance(value,str):
+            value=value[:maximum]
+        if target=="artist_name":
+            value=str(value).strip()
+            if not value:
+                raise ValueError("Artist name is required.")
+            if CreatorProfile.objects.filter(artist_name__iexact=value).exclude(pk=profile.pk).exists():
+                raise IntegrityError
+        if target=="contact_email" and value:
+            try:
+                validate_email(str(value).strip())
+            except ValidationError:
+                raise ValueError("Enter a valid contact email address.")
+            value=str(value).strip()
+        if target=="phone" and value:
+            value=re.sub(r"[\s()-]+", "", str(value))
+            if not re.fullmatch(r"(?:\+?256|0)\d{9}", value):
+                raise ValueError("Enter a valid Uganda phone number.")
         if target=="payout_number":
             value=re.sub(r"\s+", "", str(value))
             if value and not re.fullmatch(r"(?:\+?256|0)\d{9}", value):
-                return JsonResponse({"error":"Enter a valid Uganda mobile money number for payouts."},status=400)
+                raise ValueError("Enter a valid Uganda mobile money number for payouts.")
         setattr(profile,target,value)
     profile.save()
-    _activity("creator.profile_updated",f"{profile.artist_name} updated the creator profile",request.user,profile)
-    return JsonResponse({"creator":_creator_payload(profile)})
 
 
 @require_POST
@@ -1992,6 +2303,107 @@ def studio_profile_media(request,kind):
         setattr(profile,kind,media);profile.save(update_fields=[kind,"updated_at"])
     _activity("creator.branding_updated",f"{profile.artist_name} updated their {kind}",request.user,profile,{"kind":kind,"removed":request.POST.get("remove")=="1"})
     return JsonResponse({"creator":_creator_payload(profile)})
+
+
+def _apply_creator_record_label_updates(label, data):
+    fields={
+        "name":("name",150),
+        "legalName":("legal_name",150),
+        "registrationNumber":("registration_number",100),
+        "taxId":("tax_id",100),
+        "country":("country",80),
+        "address":("address",255),
+        "city":("city",100),
+        "postalCode":("postal_code",20),
+        "email":("email",254),
+        "phone":("phone",32),
+        "website":("website",255),
+        "description":("description",1200),
+        "active":("active",None),
+    }
+    for source,(target,maximum) in fields.items():
+        if source not in data:
+            continue
+        value=data[source]
+        if target=="active":
+            if not isinstance(value,bool):
+                raise ValueError("Label active status must be true or false.")
+        elif not isinstance(value,str):
+            raise ValueError(f"{source} must be text.")
+        elif maximum:
+            value=value[:maximum]
+        if target=="name":
+            value=value.strip()
+            if not value:
+                raise ValueError("Record label name is required.")
+        if target=="email" and value:
+            try:
+                validate_email(value.strip())
+            except ValidationError:
+                raise ValueError("Enter a valid record label email address.")
+            value=value.strip()
+        if target=="phone" and value:
+            value=re.sub(r"[\s()-]+", "", value)
+            if not re.fullmatch(r"\+?\d{7,15}", value):
+                raise ValueError("Enter a valid international record label phone number.")
+        if target=="website" and value:
+            try:
+                URLValidator(schemes=("http","https"))(value.strip())
+            except ValidationError:
+                raise ValueError("Enter a valid record label website URL.")
+            value=value.strip()
+        setattr(label,target,value)
+    if not label.name.strip():
+        raise ValueError("Record label name is required.")
+    label.save()
+
+
+@require_http_methods(["GET","POST"])
+def studio_record_label(request):
+    profile=_creator(request)
+    if not profile:
+        return JsonResponse({"error":"An active creator account is required."},status=403)
+    if request.method=="GET":
+        label=getattr(profile,"record_label",None)
+        return JsonResponse({"label":_creator_record_label_payload(label)})
+    data=_json_body(request)
+    if not isinstance(data,dict):
+        return JsonResponse({"error":"Invalid request body."},status=400)
+    label=getattr(profile,"record_label",None)
+    if not label:
+        label=CreatorRecordLabel(creator=profile,name=str(data.get("name","")).strip())
+    try:
+        _apply_creator_record_label_updates(label,data)
+    except ValueError as exc:
+        return JsonResponse({"error":str(exc)},status=400)
+    return JsonResponse({"label":_creator_record_label_payload(label)})
+
+
+@require_POST
+def studio_record_label_logo(request):
+    profile=_creator(request)
+    if not profile:
+        return JsonResponse({"error":"An active creator account is required."},status=403)
+    label=getattr(profile,"record_label",None)
+    if not label:
+        return JsonResponse({"error":"Create your record label profile first."},status=404)
+    if request.POST.get("remove")=="1":
+        if label.logo:
+            label.logo.delete(save=False)
+        label.logo=""
+        label.save(update_fields=["logo","updated_at"])
+    else:
+        media=request.FILES.get("file")
+        if not media or not (media.content_type or "").startswith("image/"):
+            return JsonResponse({"error":"Choose an image file."},status=400)
+        platform=PlatformSettings.current()
+        if media.size>platform.max_upload_mb*1024*1024:
+            return JsonResponse({"error":"Image exceeds the platform upload limit."},status=413)
+        if label.logo:
+            label.logo.delete(save=False)
+        label.logo=media
+        label.save(update_fields=["logo","updated_at"])
+    return JsonResponse({"label":_creator_record_label_payload(label)})
 
 
 @require_POST
@@ -3447,6 +3859,7 @@ ADMIN_RECORD_PERMISSIONS = {
     "packages": "finance.write",
     "banners": "comms.write",
     "announcements": "comms.write",
+    "ads": "comms.write",
     "notifications": "comms.write",
     "promos": "finance.write",
     "notes": "admin.access",
@@ -3538,8 +3951,9 @@ def _plan_record_payload(plan):
         "id": plan.code,
         "name": plan.name,
         "price": plan.amount,
-        "period": "year" if plan.period_days >= 360 else "month",
+        "period": "year" if plan.period_days >= 360 else "2 months" if plan.period_days == 60 else "month",
         "features": plan.features,
+        "entitlements": plan.entitlements,
         "active": plan.active,
         "subscribers": AccountSubscription.objects.filter(plan_name=plan.name).filter(
             Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now())
@@ -3596,6 +4010,7 @@ def _note_record_is_allowed(role, record):
         "packages": "finance.write",
         "banners": "comms.write",
         "announcements": "comms.write",
+        "ads": "comms.write",
         "notifications": "comms.write",
     }.get(entity.split(":", 1)[0])
     return bool(permission and _admin_can(role, permission))
@@ -3615,6 +4030,7 @@ def _validate_admin_record(category, record_id, data):
         "collections": ("draft", "live", "scheduled"),
         "banners": ("draft", "active", "paused", "ended"),
         "announcements": ("draft", "active", "ended"),
+        "ads": ("draft", "active", "paused", "ended"),
         "notifications": ("draft", "sent"),
         "reports": ("open", "actioned", "dismissed"),
     }
@@ -3637,6 +4053,18 @@ def _validate_admin_record(category, record_id, data):
             return "Enter a valid discount and redemption limit."
         if not 1 <= discount <= 99 or maximum < 1:
             return "Discount must be from 1–99% and maximum redemptions must be positive."
+    if category == "packages":
+        entitlements = data.get("entitlements", {})
+        if not isinstance(entitlements, dict):
+            return "Package entitlements must be an object."
+        allowed = {"adFree", "offlineDownloads", "videos", "accounts", "duoMix", "familyMix", "parentalControls"}
+        if set(entitlements) - allowed:
+            return "Package contains unsupported entitlements."
+        for key in ("adFree", "offlineDownloads", "videos", "duoMix", "familyMix", "parentalControls"):
+            if key in entitlements and not isinstance(entitlements[key], bool):
+                return f"Package entitlement {key} must be true or false."
+        if "accounts" in entitlements and (not isinstance(entitlements["accounts"], int) or isinstance(entitlements["accounts"], bool) or entitlements["accounts"] < 0):
+            return "Package account count must be a whole number."
     if category == "banners":
         href = str(data.get("href", "/"))
         if not href.startswith("/") or href.startswith("//"):
@@ -3645,12 +4073,27 @@ def _validate_admin_record(category, record_id, data):
             return "Choose a supported banner placement."
         if not re.fullmatch(r"#[0-9A-Fa-f]{6}", str(data.get("color", ""))):
             return "Choose a six-digit hexadecimal banner color."
+    if category == "ads":
+        if not str(data.get("title", "")).strip() or len(str(data.get("title", ""))) > 180:
+            return "An ad title of at most 180 characters is required."
+        if not str(data.get("advertiser", "")).strip() or len(str(data.get("advertiser", ""))) > 100:
+            return "An advertiser name of at most 100 characters is required."
+        if not str(data.get("audioUrl", "")).strip():
+            return "An audio URL is required for an ad campaign."
+        if data.get("status", "draft") not in ("draft", "active", "paused", "ended"):
+            return "Choose a supported ad status."
+        try:
+            interval = int(data.get("intervalTracks", 3))
+        except (TypeError, ValueError):
+            return "Enter a valid interval between ads."
+        if not 1 <= interval <= 20:
+            return "The ad interval must be from 1 to 20 tracks."
     if category == "announcements":
         if data.get("level", "info") not in ("info", "warning", "success"):
             return "Choose a supported announcement level."
         if data.get("audience", "all") not in ("all", "premium", "artists"):
             return "Choose a supported announcement audience."
-    if category in ("announcements", "banners"):
+    if category in ("announcements", "banners", "ads"):
         try:
             start = date.fromisoformat(str(data["start"]))
             end = date.fromisoformat(str(data["end"]))
@@ -3724,18 +4167,20 @@ def admin_managed_record_save(request, category, record_id):
             return JsonResponse({"error": "Enter a whole-number package price."}, status=400)
         period = data.get("period", "month")
         features = data.get("features", [])
-        if not name or price < 0 or period not in ("month", "year") or not isinstance(features, list) or not all(isinstance(item, str) for item in features):
+        entitlements = data.get("entitlements", {})
+        if not name or price < 0 or period not in ("month", "2 months", "year") or not isinstance(features, list) or not all(isinstance(item, str) for item in features) or not isinstance(entitlements, dict):
             return JsonResponse({"error": "Package name, price, billing period, or features are invalid."}, status=400)
         plan, _ = SubscriptionPlan.objects.get_or_create(
             code=code,
-            defaults={"name": name, "amount": price, "period_days": 365 if period == "year" else 30},
+            defaults={"name": name, "amount": price, "period_days": 365 if period == "year" else 60 if period == "2 months" else 30},
         )
         plan.name = name
         plan.amount = price
-        plan.period_days = 365 if period == "year" else 30
+        plan.period_days = 365 if period == "year" else 60 if period == "2 months" else 30
         plan.features = [item[:120] for item in features[:20]]
+        plan.entitlements = entitlements
         plan.active = bool(data.get("active", False))
-        plan.save(update_fields=["name", "amount", "period_days", "features", "active", "updated_at"])
+        plan.save(update_fields=["name", "amount", "period_days", "features", "entitlements", "active", "updated_at"])
         _activity("admin.subscription_plan", f"Admin updated subscription plan {plan.name}", request.user, plan, {"active": plan.active})
         return JsonResponse({"record": _plan_record_payload(plan)})
     if category == "promos":
@@ -4153,6 +4598,7 @@ def admin_playlist_status(request, playlist_id):
 def admin_creator_data(request):
     creators=[]
     for profile in CreatorProfile.objects.select_related("user","payment").order_by("-created_at"):
+        label=getattr(profile,"record_label",None)
         genre=profile.songs.values("genre").annotate(total=Count("id")).order_by("-total","genre").first()
         creators.append({
             "id":profile.pk,"userId":profile.user_id,"name":profile.artist_name,"email":profile.user.email,
@@ -4163,6 +4609,22 @@ def admin_creator_data(request):
             "country":profile.country,"identityStatus":profile.identity_status,
             "identitySubmittedAt":profile.identity_submitted_at.isoformat() if profile.identity_submitted_at else None,
             "hasIdentityDocument":bool(profile.identity_document),
+            "fullName":profile.full_name,"contactEmail":profile.contact_email,"phone":profile.phone,
+            "address":profile.address,"city":profile.city,"postalCode":profile.postal_code,"taxId":profile.tax_id,
+            "labelName":label.name if label else "",
+            "labelLegalName":label.legal_name if label else "",
+            "labelRegistrationNumber":label.registration_number if label else "",
+            "labelTaxId":label.tax_id if label else "",
+            "labelCountry":label.country if label else "",
+            "labelAddress":label.address if label else "",
+            "labelCity":label.city if label else "",
+            "labelPostalCode":label.postal_code if label else "",
+            "labelEmail":label.email if label else "",
+            "labelPhone":label.phone if label else "",
+            "labelWebsite":label.website if label else "",
+            "labelDescription":label.description if label else "",
+            "labelLogoId":label.logo.url if label and label.logo else None,
+            "labelActive":label.active if label else False,
         })
     payments=[{"reference":p.reference,"email":p.user.email,"amount":p.amount_ugx,"method":p.method,"status":p.status,"provider":p.provider,"created":p.created_at.isoformat()} for p in CreatorPayment.objects.select_related("user").order_by("-created_at")]
     queue=[{**_song_payload(s,True),"artist":s.creator.artist_name,"email":s.creator.user.email,
@@ -4203,6 +4665,54 @@ def admin_creator_data(request):
             "extraConfig": platform.extra_config if role == "super" else {},
         },
     })
+
+
+@require_POST
+@admin_session_required("artists.write")
+def admin_creator_profile_update(request, creator_id):
+    data=_json_body(request)
+    if not isinstance(data,dict):
+        return JsonResponse({"error":"Invalid request body."},status=400)
+    profile=CreatorProfile.objects.filter(pk=creator_id).first()
+    if not profile:
+        return JsonResponse({"error":"Creator not found."},status=404)
+    try:
+        _apply_creator_profile_updates(profile,data)
+    except ValueError as exc:
+        return JsonResponse({"error":str(exc)},status=400)
+    except IntegrityError:
+        return JsonResponse({"error":"That artist name is already in use."},status=409)
+    label_keys={
+        "labelName","labelLegalName","labelRegistrationNumber","labelTaxId","labelCountry",
+        "labelAddress","labelCity","labelPostalCode","labelEmail","labelPhone",
+        "labelWebsite","labelDescription","labelActive",
+    }
+    if label_keys.intersection(data):
+        label=getattr(profile,"record_label",None)
+        if not label:
+            label=CreatorRecordLabel(creator=profile,name=str(data.get("labelName","")).strip())
+        label_data={
+            "name":data["labelName"] if "labelName" in data else label.name,
+            "legalName":data.get("labelLegalName",label.legal_name),
+            "registrationNumber":data.get("labelRegistrationNumber",label.registration_number),
+            "taxId":data.get("labelTaxId",label.tax_id),
+            "country":data.get("labelCountry",label.country),
+            "address":data.get("labelAddress",label.address),
+            "city":data.get("labelCity",label.city),
+            "postalCode":data.get("labelPostalCode",label.postal_code),
+            "email":data.get("labelEmail",label.email),
+            "phone":data.get("labelPhone",label.phone),
+            "website":data.get("labelWebsite",label.website),
+            "description":data.get("labelDescription",label.description),
+            "active":data.get("labelActive",label.active),
+        }
+        try:
+            _apply_creator_record_label_updates(label,label_data)
+        except ValueError as exc:
+            return JsonResponse({"error":str(exc)},status=400)
+    _activity("admin.creator_profile_updated",f"Admin updated {profile.artist_name}'s creator profile",
+        request.user,profile,{"fields":sorted(data.keys())})
+    return JsonResponse({"creator":_creator_payload(profile)})
 
 
 @require_GET

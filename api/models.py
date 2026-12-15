@@ -72,6 +72,7 @@ class SubscriptionPlan(models.Model):
     currency = models.CharField(max_length=3, default="UGX")
     period_days = models.PositiveSmallIntegerField(default=30)
     features = models.JSONField(default=list, blank=True)
+    entitlements = models.JSONField(default=dict, blank=True)
     active = models.BooleanField(default=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
@@ -222,7 +223,7 @@ class PlaylistInvite(models.Model):
 
 
 class PlatformSettings(models.Model):
-    registration_fee_ugx = models.PositiveIntegerField(default=50000)
+    registration_fee_ugx = models.PositiveIntegerField(default=30000)
     stream_rate_ugx = models.PositiveIntegerField(default=4)
     minimum_payout_ugx = models.PositiveIntegerField(default=20000)
     require_review = models.BooleanField(default=True)
@@ -243,6 +244,7 @@ class PlatformSettings(models.Model):
 
 class CreatorPayment(models.Model):
     class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
         SUCCEEDED = "succeeded", "Succeeded"
         FAILED = "failed", "Failed"
         REFUNDED = "refunded", "Refunded"
@@ -250,7 +252,8 @@ class CreatorPayment(models.Model):
     class Method(models.TextChoices):
         MTN = "mtn_momo", "MTN Mobile Money"
         AIRTEL = "airtel_money", "Airtel Money"
-        CARD = "card_demo", "Card (demo)"
+        CARD = "card", "Card"
+        CARD_DEMO = "card_demo", "Card (legacy demo)"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="creator_payments")
@@ -260,7 +263,19 @@ class CreatorPayment(models.Model):
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.SUCCEEDED)
     reference = models.CharField(max_length=40, unique=True)
     payout_number = models.CharField(max_length=32, blank=True)
+    artist_name = models.CharField(max_length=100, blank=True)
+    country = models.CharField(max_length=80, blank=True)
+    identity_document = models.FileField(
+        upload_to="",
+        storage=PrivateCreatorIdentityStorage(),
+        blank=True,
+    )
+    provider_request_id = models.CharField(max_length=100, blank=True)
+    provider_transaction_id = models.CharField(max_length=100, blank=True, db_index=True)
+    checkout_url = models.URLField(blank=True)
+    provider_message = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
     completed_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
@@ -284,6 +299,13 @@ class CreatorProfile(models.Model):
     artist_name = models.CharField(max_length=100, unique=True)
     bio = models.TextField(blank=True, max_length=1200)
     country = models.CharField(max_length=80, default="Uganda")
+    full_name = models.CharField(max_length=150, blank=True)
+    contact_email = models.EmailField(max_length=254, blank=True)
+    phone = models.CharField(max_length=32, blank=True)
+    address = models.CharField(max_length=255, blank=True)
+    city = models.CharField(max_length=100, blank=True)
+    postal_code = models.CharField(max_length=20, blank=True)
+    tax_id = models.CharField(max_length=100, blank=True)
     identity_document = models.FileField(
         upload_to="",
         storage=PrivateCreatorIdentityStorage(),
@@ -309,6 +331,33 @@ class CreatorProfile(models.Model):
 
     def __str__(self):
         return self.artist_name
+
+
+class CreatorRecordLabel(models.Model):
+    creator = models.OneToOneField(
+        CreatorProfile,
+        on_delete=models.CASCADE,
+        related_name="record_label",
+    )
+    name = models.CharField(max_length=150)
+    legal_name = models.CharField(max_length=150, blank=True)
+    registration_number = models.CharField(max_length=100, blank=True)
+    tax_id = models.CharField(max_length=100, blank=True)
+    country = models.CharField(max_length=80, blank=True)
+    address = models.CharField(max_length=255, blank=True)
+    city = models.CharField(max_length=100, blank=True)
+    postal_code = models.CharField(max_length=20, blank=True)
+    email = models.EmailField(max_length=254, blank=True)
+    phone = models.CharField(max_length=32, blank=True)
+    website = models.URLField(max_length=255, blank=True)
+    description = models.TextField(max_length=1200, blank=True)
+    logo = models.FileField(upload_to="creators/labels/", blank=True)
+    active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return self.name
 
 
 class CreatorFollow(models.Model):

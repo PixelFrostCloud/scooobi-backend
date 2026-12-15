@@ -1,7 +1,7 @@
 from django.contrib import admin
 from django.conf import settings
 
-from .models import (UserProfile, AccountSubscription, RedeemCode, RedeemCodeUse, SubscriptionPlan, SubscriptionPayment, PlatformSettings, CreatorPayment, CreatorProfile, CreatorFollow,
+from .models import (UserProfile, AccountSubscription, RedeemCode, RedeemCodeUse, SubscriptionPlan, SubscriptionPayment, PlatformSettings, CreatorPayment, CreatorProfile, CreatorRecordLabel, CreatorFollow,
     ListenerPlaylist, ListenerPlaylistEntry, PlaylistCollaborator, PlaylistInvite,
     StudioAlbum, StudioSong, PodcastShow, PodcastEpisode, SongMetric, CountedStream, ListenerTrackAffinity, ListenerAlbumSave, ListenerLibraryActivity,
     ListenerSearchCache, ListenerMix, CreatorPayoutRequest, PlatformActivity)
@@ -170,6 +170,13 @@ class CreatorProfileAdmin(admin.ModelAdmin):
     list_display = ("artist_name", "user", "status", "country", "created_at")
     list_filter = ("status", "country", "created_at")
     search_fields = ("artist_name", "user__email")
+
+
+@admin.register(CreatorRecordLabel)
+class CreatorRecordLabelAdmin(admin.ModelAdmin):
+    list_display = ("name", "creator", "country", "active", "updated_at")
+    list_filter = ("active", "country")
+    search_fields = ("name", "legal_name", "creator__artist_name", "email")
 
 
 @admin.register(CreatorFollow)

@@ -1,7 +1,8 @@
 from io import BytesIO
 import json
 import struct
-from datetime import timedelta
+import urllib.error
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -17,10 +18,29 @@ from django.test import RequestFactory, TestCase, override_settings
 from django.utils import timezone
 
 from .media import media_file
-from .models import CountedStream, CreatorFollow, CreatorPayment, CreatorPayoutRequest, CreatorProfile, ListenerAlbumSave, ListenerFollow, ListenerLibraryActivity, ListenerMix, ListenerNotification, ListenerPlaylist, ListenerPlaylistEntry, ListenerPodcastEpisodeSave, ListenerPodcastFollow, ListenerSearchCache, ListenerTrackAffinity, PlatformActivity, PlatformSettings, PodcastEpisode, PodcastShow, SongMetric, StudioAlbum, StudioSong, StudioSplitAgreement, StudioSplitShare, UserProfile
+from .models import AccountSubscription, AdminManagedRecord, CountedStream, CreatorFollow, CreatorPayment, CreatorPayoutRequest, CreatorProfile, CreatorRecordLabel, ListenerAlbumSave, ListenerFollow, ListenerLibraryActivity, ListenerMix, ListenerNotification, ListenerPlaylist, ListenerPlaylistEntry, ListenerPodcastEpisodeSave, ListenerPodcastFollow, ListenerSearchCache, ListenerTrackAffinity, PlatformActivity, PlatformSettings, PodcastEpisode, PodcastShow, SongMetric, StudioAlbum, StudioSong, StudioSplitAgreement, StudioSplitShare, SubscriptionPayment, SubscriptionPlan, UserProfile
+from .payments import PaymentProviderError, _request, iotec_currency_matches
 
 
 class ListenerSignupTests(TestCase):
+    def test_listener_signup_saves_date_of_birth_and_country(self):
+        response = self.client.post(
+            "/api/auth/register/",
+            data=json.dumps({
+                "email": "profile-listener@example.com",
+                "password": "a-unique-listener-password",
+                "display_name": "Profile Listener",
+                "date_of_birth": "2000-01-01",
+                "country": "Uganda",
+            }),
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        profile = UserProfile.objects.get(user__email="profile-listener@example.com")
+        self.assertEqual(profile.date_of_birth.isoformat(), "2000-01-01")
+        self.assertEqual(profile.country, "Uganda")
+
     def test_listener_can_register_without_optional_profile_details(self):
         response = self.client.post(
             "/api/auth/register/",
@@ -2207,18 +2227,21 @@ class CreatorIdentityVerificationTests(TestCase):
     def setUp(self):
         self.private_dir = TemporaryDirectory()
         self.addCleanup(self.private_dir.cleanup)
-        storage = CreatorProfile._meta.get_field("identity_document").storage
-        self.storage = storage
-        self.old_location = storage._location
-        self.old_cached_location = storage.__dict__.pop("location", None)
-        storage._location = Path(self.private_dir.name)
+        self.storages = []
+        for model in (CreatorPayment, CreatorProfile):
+            storage = model._meta.get_field("identity_document").storage
+            old_location = storage._location
+            old_cached_location = storage.__dict__.pop("location", None)
+            storage._location = Path(self.private_dir.name)
+            self.storages.append((storage, old_location, old_cached_location))
         self.addCleanup(self._restore_private_storage)
 
     def _restore_private_storage(self):
-        self.storage._location = self.old_location
-        self.storage.__dict__.pop("location", None)
-        if self.old_cached_location is not None:
-            self.storage.__dict__["location"] = self.old_cached_location
+        for storage, old_location, old_cached_location in self.storages:
+            storage._location = old_location
+            storage.__dict__.pop("location", None)
+            if old_cached_location is not None:
+                storage.__dict__["location"] = old_cached_location
 
     def _identity_upload(self):
         return SimpleUploadedFile("national-id.pdf", b"%PDF-1.7\nprivate id", content_type="application/pdf")
@@ -2230,27 +2253,177 @@ class CreatorIdentityVerificationTests(TestCase):
         missing_document = self.client.post("/api/studio/register/", {
             "artist_name": "New Creator",
             "country": "Uganda",
-            "method": "card_demo",
+            "method": "card",
             "payout_number": "",
         })
         self.assertEqual(missing_document.status_code, 400)
         self.assertIn("national ID", missing_document.json()["error"])
         self.assertFalse(CreatorProfile.objects.filter(user=owner).exists())
 
-        response = self.client.post("/api/studio/register/", {
-            "artist_name": "New Creator",
-            "country": "Uganda",
-            "method": "card_demo",
-            "payout_number": "",
-            "identity_document": self._identity_upload(),
-        })
+        with patch("api.views.flutterwave_configured", return_value=True), patch(
+            "api.views.start_flutterwave_creator_checkout",
+            return_value="https://checkout.example/card",
+        ):
+            response = self.client.post("/api/studio/register/", {
+                "artist_name": "New Creator",
+                "country": "Uganda",
+                "method": "card",
+                "payout_number": "",
+                "identity_document": self._identity_upload(),
+            })
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json()["creator"]["identityStatus"], CreatorProfile.IdentityStatus.PENDING)
-        self.assertNotIn("identityDocument", response.json()["creator"])
+        self.assertEqual(response.json()["checkout_url"], "https://checkout.example/card")
+        payment = CreatorPayment.objects.get(user=owner)
+        self.assertEqual(payment.status, CreatorPayment.Status.PENDING)
+        self.assertFalse(CreatorProfile.objects.filter(user=owner).exists())
+
+        with patch("api.views.verify_flutterwave_transaction", return_value={
+            "status": "successful",
+            "tx_ref": payment.reference,
+            "currency": "UGX",
+            "amount": payment.amount_ugx,
+            "id": "flutterwave-transaction",
+        }):
+            confirmed = self.client.post(
+                f"/api/studio/register/status/{payment.reference}/",
+                data=json.dumps({"transaction_id": "flutterwave-transaction"}),
+                content_type="application/json",
+            )
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(confirmed.json()["status"], CreatorPayment.Status.SUCCEEDED)
         profile = CreatorProfile.objects.get(user=owner)
+        self.assertEqual(profile.identity_status, CreatorProfile.IdentityStatus.PENDING)
         self.assertTrue(Path(profile.identity_document.path).is_file())
         with self.assertRaises(Http404):
             media_file(RequestFactory().get(f"/media/{profile.identity_document.name}"), profile.identity_document.name)
+
+    def test_mobile_money_registration_confirms_after_provider_status_check(self):
+        owner = get_user_model().objects.create_user(username="mobile-creator", password="test-pass-123")
+        self.client.force_login(owner)
+        with patch("api.views.iotec_configured", return_value=True), patch(
+            "api.views.start_iotec_creator_collection",
+            return_value={"request_id": "iotec-request", "message": "Approve the prompt."},
+        ):
+            response = self.client.post("/api/studio/register/", {
+                "artist_name": "Mobile Creator",
+                "country": "Uganda",
+                "method": "mtn_momo",
+                "payout_number": "0770123456",
+                "identity_document": self._identity_upload(),
+            })
+        self.assertEqual(response.status_code, 201)
+        payment = CreatorPayment.objects.get(user=owner)
+        self.assertEqual(payment.status, CreatorPayment.Status.PENDING)
+        self.assertFalse(CreatorProfile.objects.filter(user=owner).exists())
+
+        with patch("api.views.check_iotec_collection", return_value={
+            "status": "Success",
+            "externalId": payment.reference,
+            "currency": "UGX",
+            "amount": payment.amount_ugx,
+            "id": "iotec-transaction",
+        }):
+            confirmed = self.client.post(f"/api/studio/register/status/{payment.reference}/")
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(confirmed.json()["status"], CreatorPayment.Status.SUCCEEDED)
+        self.assertTrue(CreatorProfile.objects.filter(user=owner, artist_name="Mobile Creator").exists())
+        subscription = AccountSubscription.objects.get(user=owner)
+        self.assertEqual(subscription.plan_name, "Premium Individual")
+        self.assertGreater(subscription.expires_at, timezone.now() + timedelta(days=179))
+
+    def test_iotec_test_currency_is_only_accepted_for_mock_wallet(self):
+        self.assertTrue(iotec_currency_matches({
+            "currency": "ITX",
+            "vendor": "Mock",
+            "wallet": {"name": "TEST WALLET"},
+        }, "UGX"))
+        self.assertFalse(iotec_currency_matches({
+            "currency": "ITX",
+            "vendor": "MTN",
+            "wallet": {"name": "PRODUCTION WALLET"},
+        }, "UGX"))
+
+    def test_creator_professional_profile_and_record_label_are_saved_and_admin_editable(self):
+        owner = get_user_model().objects.create_user(username="professional-creator", password="test-pass-123")
+        payment = CreatorPayment.objects.create(
+            user=owner,
+            method=CreatorPayment.Method.MTN,
+            amount_ugx=30000,
+            reference="PROFESSIONAL-CREATOR",
+        )
+        profile = CreatorProfile.objects.create(
+            user=owner,
+            payment=payment,
+            artist_name="Professional Creator",
+            status=CreatorProfile.Status.ACTIVE,
+            identity_status=CreatorProfile.IdentityStatus.APPROVED,
+        )
+        self.client.force_login(owner)
+        updated = self.client.post(
+            "/api/studio/profile/",
+            data=json.dumps({
+                "fullName": "Jane Doe",
+                "contactEmail": "jane@example.com",
+                "phone": "0770123456",
+                "address": "12 Main Street",
+                "city": "Kampala",
+                "postalCode": "10001",
+                "taxId": "TIN-123",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(updated.status_code, 200)
+        profile.refresh_from_db()
+        self.assertEqual(profile.full_name, "Jane Doe")
+        self.assertEqual(profile.contact_email, "jane@example.com")
+
+        label = self.client.post(
+            "/api/studio/label/",
+            data=json.dumps({
+                "name": "Doe Records",
+                "legalName": "Doe Records Limited",
+                "country": "Uganda",
+                "email": "label@example.com",
+                "phone": "0770123456",
+                "website": "https://example.com",
+                "description": "Independent record label.",
+                "active": True,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(label.status_code, 200)
+        self.assertEqual(label.json()["label"]["name"], "Doe Records")
+        self.assertTrue(CreatorRecordLabel.objects.filter(creator=profile, name="Doe Records").exists())
+
+        session = self.client.session
+        session["scooobi_admin_active"] = True
+        session.save()
+        with patch("api.views._is_configured_superadmin", return_value=True):
+            admin_update = self.client.post(
+                f"/api/admin/creators/{profile.pk}/profile/",
+                data=json.dumps({
+                    "fullName": "Jane Admin Doe",
+                    "labelName": "Doe Records Admin",
+                    "labelActive": True,
+                }),
+                content_type="application/json",
+            )
+        self.assertEqual(admin_update.status_code, 200)
+        profile.refresh_from_db()
+        self.assertEqual(profile.full_name, "Jane Admin Doe")
+        self.assertEqual(profile.record_label.name, "Doe Records Admin")
+
+    def test_provider_http_error_returns_safe_provider_message(self):
+        error = urllib.error.HTTPError(
+            "https://pay.iotec.io/api/collections/collect",
+            400,
+            "Bad Request",
+            {},
+            BytesIO(b'{"code":"BadRequest","message":"Using real number on test wallet"}'),
+        )
+        with patch("api.payments.urllib.request.urlopen", side_effect=error):
+            with self.assertRaisesRegex(PaymentProviderError, "Using real number on test wallet"):
+                _request("https://pay.iotec.io/api/collections/collect", "POST", body={})
 
     def test_existing_creator_can_submit_id_and_admin_only_can_review_it(self):
         owner = get_user_model().objects.create_user(username="existing-creator", password="test-pass-123")
@@ -2637,3 +2810,120 @@ class AdminLiveCatalogTests(TestCase):
         response = self.client.get("/api/admin/songs/")
 
         self.assertEqual(response.status_code, 401)
+
+
+class PremiumEntitlementsAndAdsTests(TestCase):
+    def test_individual_plan_has_video_access(self):
+        plan = SubscriptionPlan.objects.get(code="individual")
+
+        self.assertTrue(plan.entitlements["videos"])
+        self.assertIn("Music videos", plan.features)
+
+    def test_free_account_has_no_video_access_but_student_does(self):
+        listener = get_user_model().objects.create_user(username="free-listener", password="test-pass-123")
+        self.client.force_login(listener)
+
+        account = self.client.get("/api/account/")
+
+        self.assertEqual(account.status_code, 200)
+        self.assertFalse(account.json()["entitlements"]["videos"])
+        self.assertFalse(account.json()["entitlements"]["adFree"])
+
+        student = SubscriptionPlan.objects.get(code="student")
+        self.assertTrue(student.entitlements["videos"])
+        self.assertIn("Music videos", student.features)
+
+    def test_existing_creator_account_snapshot_grants_premium(self):
+        creator = get_user_model().objects.create_user(username="existing-creator", password="test-pass-123")
+        payment = CreatorPayment.objects.create(
+            user=creator,
+            method=CreatorPayment.Method.MTN,
+            amount_ugx=30000,
+            reference="EXISTING-CREATOR",
+        )
+        CreatorProfile.objects.create(
+            user=creator,
+            payment=payment,
+            artist_name="Existing Creator",
+            status=CreatorProfile.Status.ACTIVE,
+            identity_status=CreatorProfile.IdentityStatus.APPROVED,
+        )
+        self.client.force_login(creator)
+
+        response = self.client.get("/api/account/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["creator_status"], "active")
+        self.assertEqual(response.json()["plan"], "Premium Individual")
+        self.assertGreater(
+            datetime.fromisoformat(response.json()["plan_expires_at"].replace("Z", "+00:00")),
+            timezone.now() + timedelta(days=179),
+        )
+
+    def test_iotec_checkout_and_status_confirm_subscription(self):
+        listener = get_user_model().objects.create_user(username="mobile-listener", password="test-pass-123")
+        self.client.force_login(listener)
+        with patch("api.views.iotec_configured", return_value=True), patch(
+            "api.views.start_iotec_collection",
+            return_value={"request_id": "iotec-request", "message": "Approve the prompt."},
+        ):
+            started = self.client.post("/api/billing/checkout/", data=json.dumps({
+                "plan": "student",
+                "country": "UG",
+                "provider": "iotec",
+                "phone": "0770123456",
+            }), content_type="application/json")
+        self.assertEqual(started.status_code, 201)
+        payment = SubscriptionPayment.objects.get(reference=started.json()["reference"])
+        self.assertEqual(payment.payer_phone, "0770123456")
+
+        with patch("api.views.check_iotec_collection", return_value={
+            "status": "Success",
+            "externalId": payment.reference,
+            "currency": "UGX",
+            "amount": payment.amount,
+            "id": "iotec-transaction",
+        }):
+            confirmed = self.client.post(f"/api/billing/payments/{payment.reference}/status/")
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(confirmed.json()["status"], SubscriptionPayment.Status.SUCCESS)
+        self.assertEqual(confirmed.json()["plan"], "Premium Student")
+        self.assertTrue(confirmed.json()["entitlements"]["adFree"])
+
+    def test_billing_plans_expose_server_managed_entitlements(self):
+        plan = SubscriptionPlan.objects.get(code="duo")
+        plan.entitlements["videos"] = True
+        plan.entitlements["accounts"] = 2
+        plan.save(update_fields=["entitlements"])
+
+        response = self.client.get("/api/billing/plans/")
+
+        self.assertEqual(response.status_code, 200)
+        duo = next(item for item in response.json()["plans"] if item["id"] == "duo")
+        self.assertTrue(duo["entitlements"]["videos"])
+        self.assertEqual(duo["entitlements"]["accounts"], 2)
+
+    def test_active_ad_campaigns_are_returned_for_listener_playback(self):
+        today = timezone.localdate()
+        AdminManagedRecord.objects.create(
+            category="ads",
+            record_id="active-ad",
+            data={
+                "title": "Scooobi audio ad",
+                "advertiser": "Example",
+                "body": "Listen to this sponsor.",
+                "audioUrl": "https://example.com/ad.mp3",
+                "imageUrl": "",
+                "destinationUrl": "https://example.com",
+                "intervalTracks": 3,
+                "status": "active",
+                "start": today.isoformat(),
+                "end": (today + timedelta(days=1)).isoformat(),
+            },
+        )
+
+        response = self.client.get("/api/ads/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["campaigns"][0]["id"], "active-ad")
+        self.assertEqual(response.json()["campaigns"][0]["intervalTracks"], 3)
