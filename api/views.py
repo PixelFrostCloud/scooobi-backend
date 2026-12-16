@@ -3356,6 +3356,58 @@ def listener_catalog(request):
 
 
 @require_GET
+def listener_artist_profile(request, route_id):
+    route_slug = re.sub(r"[^a-z0-9]+", "-", route_id.casefold()).strip("-")
+    if route_slug.startswith("b-"):
+        route_slug = route_slug[2:]
+    creators = CreatorProfile.objects.filter(
+        status=CreatorProfile.Status.ACTIVE,
+        identity_status=CreatorProfile.IdentityStatus.APPROVED,
+    )
+    matching_creators = [
+        creator for creator in creators
+        if re.sub(r"[^a-z0-9]+", "-", creator.artist_name.casefold()).strip("-") == route_slug
+    ]
+    if len(matching_creators) != 1:
+        return JsonResponse({"error": "This artist profile is not available."}, status=404)
+
+    creator = matching_creators[0]
+    now = timezone.now()
+    since = timezone.localdate() - timedelta(days=29)
+    published_songs = StudioSong.objects.filter(
+        creator=creator,
+        review_status=StudioSong.Review.APPROVED,
+        visibility__in=(StudioSong.Visibility.PUBLIC, StudioSong.Visibility.SCHEDULED),
+        takedown=False,
+    ).filter(Q(publish_at__isnull=True) | Q(publish_at__lte=now))
+    monthly_listeners = CountedStream.objects.filter(
+        song__in=published_songs,
+        day__gte=since,
+    ).values("listener_key").distinct().count()
+    return JsonResponse({
+        "artist": {"id": creator.pk, "name": creator.artist_name},
+        "profile": {
+            "id": creator.pk,
+            "bio": creator.bio,
+            "avatarId": creator.avatar.url if creator.avatar else None,
+            "bannerId": creator.banner.url if creator.banner else None,
+            "verified": True,
+            "monthlyListeners": monthly_listeners,
+            "followers": CreatorFollow.objects.filter(creator=creator).count(),
+            "isFollowing": request.user.is_authenticated and CreatorFollow.objects.filter(
+                user=request.user, creator=creator
+            ).exists(),
+            "links": {
+                "instagram": creator.instagram,
+                "x": creator.x_url,
+                "youtube": creator.youtube,
+                "website": creator.website,
+            },
+        },
+    })
+
+
+@require_GET
 def listener_top_100(request):
     period_days = {"week": 7, "month": 30}
     period = request.GET.get("period", "week")

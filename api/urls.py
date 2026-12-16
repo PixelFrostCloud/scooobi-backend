@@ -73,6 +73,7 @@ urlpatterns = [
     path("admin/podcasts/shows/<uuid:show_id>/review/", views.admin_review_podcast_show, name="api-admin-podcast-show-review"),
     path("admin/podcasts/episodes/<uuid:episode_id>/review/", views.admin_review_podcast_episode, name="api-admin-podcast-episode-review"),
     path("listener/catalog/", views.listener_catalog, name="api-listener-catalog"),
+    path("listener/artists/<slug:route_id>/", views.listener_artist_profile, name="api-listener-artist-profile"),
     path("listener/top-100/", views.listener_top_100, name="api-listener-top-100"),
     path("listener/popular-artists/", views.listener_popular_artists, name="api-listener-popular-artists"),
     path("listener/search/", views.listener_search, name="api-listener-search"),

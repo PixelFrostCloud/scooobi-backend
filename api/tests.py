@@ -1041,6 +1041,42 @@ class ListenerCatalogTests(TestCase):
         )
         self.album.songs.add(self.song)
 
+    def test_verified_artist_profile_is_available_without_published_releases(self):
+        user_model = get_user_model()
+        owner = user_model.objects.create_user(
+            username="verified-artist",
+            email="verified-artist@example.com",
+            password="test-pass-123",
+        )
+        payment = CreatorPayment.objects.create(
+            user=owner,
+            method=CreatorPayment.Method.MTN,
+            amount_ugx=50000,
+            reference="CREATOR-VERIFIED-EMPTY",
+        )
+        creator = CreatorProfile.objects.create(
+            user=owner,
+            payment=payment,
+            artist_name="SLB",
+            bio="Verified artist biography.",
+            identity_status=CreatorProfile.IdentityStatus.APPROVED,
+        )
+
+        response = self.client.get("/api/listener/artists/slb/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["artist"]["name"], "SLB")
+        self.assertTrue(response.json()["profile"]["verified"])
+        self.assertEqual(response.json()["profile"]["bio"], "Verified artist biography.")
+        alias_response = self.client.get("/api/listener/artists/b-slb/")
+        self.assertEqual(alias_response.status_code, 200)
+        self.assertEqual(alias_response.json()["artist"]["id"], creator.pk)
+
+    def test_listener_artist_profile_does_not_expose_unverified_creators(self):
+        response = self.client.get("/api/listener/artists/test-artist/")
+
+        self.assertEqual(response.status_code, 404)
+
     def test_catalog_includes_real_creator_content_and_recent_listener_count(self):
         today = timezone.localdate()
         CountedStream.objects.create(song=self.song, listener_key="listener:one", day=today)

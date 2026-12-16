@@ -18,6 +18,10 @@ Start the frontend separately from `sp` with `npm run dev`. Use `http://localhos
 
 The Django admin is at `http://localhost:8000/admin/`. The API health endpoint is `http://localhost:8000/api/health/`.
 
+## Production PostgreSQL
+
+The backend supports PostgreSQL through the `DJANGO_DB_*` variables in `.env.example`. For production, set `DJANGO_DB_ENGINE=django.db.backends.postgresql`, then provide the database name, user, password, host, and port (`5432` by default). Keep the SQLite values for local development. Install the PostgreSQL driver with `python -m pip install -r requirements.txt` before running migrations.
+
 Authentication endpoints are `GET /api/auth/csrf/`, `GET /api/auth/me/`, `POST /api/auth/login/`, `POST /api/auth/register/`, `POST /api/auth/profile/`, and `POST /api/auth/logout/`. The custom admin also uses `POST /api/auth/admin/login/`, `GET /api/auth/admin/me/`, and `POST /api/auth/admin/logout/`; access is limited to the configured `DJANGO_SUPERADMIN_EMAIL`, and admin sessions expire when the browser closes. Endpoints use Django sessions and CSRF protection. `FRONTEND_ORIGINS` is a comma separated list of allowed frontend origins.
 
 ## Listener catalog
