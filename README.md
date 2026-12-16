@@ -22,6 +22,10 @@ The Django admin is at `http://localhost:8000/admin/`. The API health endpoint i
 
 The backend supports PostgreSQL through the `DJANGO_DB_*` variables in `.env.example`. For production, set `DJANGO_DB_ENGINE=django.db.backends.postgresql`, then provide the database name, user, password, host, and port (`5432` by default). Keep the SQLite values for local development. Install the PostgreSQL driver with `python -m pip install -r requirements.txt` before running migrations.
 
+## Free test deployment
+
+The `render.yaml` Blueprint configures a free Render web service and a free Render PostgreSQL database in Virginia. Render's free Postgres expires after 30 days, so export any test data before then. The free Render filesystem is ephemeral, so uploaded audio, images, identity documents, and podcast media are not durable and may disappear after a restart or redeploy. Do not use this configuration for production or upload real identity documents.
+
 Authentication endpoints are `GET /api/auth/csrf/`, `GET /api/auth/me/`, `POST /api/auth/login/`, `POST /api/auth/register/`, `POST /api/auth/profile/`, and `POST /api/auth/logout/`. The custom admin also uses `POST /api/auth/admin/login/`, `GET /api/auth/admin/me/`, and `POST /api/auth/admin/logout/`; access is limited to the configured `DJANGO_SUPERADMIN_EMAIL`, and admin sessions expire when the browser closes. Endpoints use Django sessions and CSRF protection. `FRONTEND_ORIGINS` is a comma separated list of allowed frontend origins.
 
 ## Listener catalog

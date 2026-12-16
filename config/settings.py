@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -37,6 +38,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     'django.contrib.sessions.middleware.SessionMiddleware',
 	"corsheaders.middleware.CorsMiddleware",
     'django.middleware.common.CommonMiddleware',
@@ -70,19 +72,50 @@ WSGI_APPLICATION = 'config.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/4.2/ref/settings/#databases
 
-DB_ENGINE = os.environ.get("DJANGO_DB_ENGINE", "django.db.backends.sqlite3")
-DB_NAME = os.environ.get("DJANGO_DB_NAME", "db.sqlite3")
-if DB_ENGINE == "django.db.backends.sqlite3" and not Path(DB_NAME).is_absolute():
-    DB_NAME = BASE_DIR / DB_NAME
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+DB_OPTIONS = {}
+if DATABASE_URL:
+    parsed_database_url = urlsplit(DATABASE_URL)
+    if (
+        parsed_database_url.scheme not in {"postgres", "postgresql"}
+        or not parsed_database_url.hostname
+        or not parsed_database_url.path.strip("/")
+    ):
+        raise ValueError("DATABASE_URL must be a PostgreSQL connection URL.")
+    DB_ENGINE = "django.db.backends.postgresql"
+    DB_NAME = unquote(parsed_database_url.path.lstrip("/"))
+    DB_USER = unquote(parsed_database_url.username or "")
+    DB_PASSWORD = unquote(parsed_database_url.password or "")
+    DB_HOST = parsed_database_url.hostname
+    DB_PORT = str(parsed_database_url.port or "")
+    DB_OPTIONS = {
+        key: values[-1]
+        for key, values in parse_qs(parsed_database_url.query).items()
+    }
+else:
+    DB_ENGINE = os.environ.get("DJANGO_DB_ENGINE", "django.db.backends.sqlite3")
+    DB_NAME = os.environ.get("DJANGO_DB_NAME", "db.sqlite3")
+    DB_USER = os.environ.get("DJANGO_DB_USER", "")
+    DB_PASSWORD = os.environ.get("DJANGO_DB_PASSWORD", "")
+    DB_HOST = os.environ.get("DJANGO_DB_HOST", "")
+    DB_PORT = os.environ.get("DJANGO_DB_PORT", "")
+    if DB_ENGINE == "django.db.backends.sqlite3" and not Path(DB_NAME).is_absolute():
+        DB_NAME = BASE_DIR / DB_NAME
+
+if DB_ENGINE == "django.db.backends.postgresql":
+    DB_SSLMODE = os.environ.get("DJANGO_DB_SSLMODE", "").strip()
+    if DB_SSLMODE:
+        DB_OPTIONS["sslmode"] = DB_SSLMODE
 
 DATABASES = {
     "default": {
         "ENGINE": DB_ENGINE,
         "NAME": DB_NAME,
-        "USER": os.environ.get("DJANGO_DB_USER", ""),
-        "PASSWORD": os.environ.get("DJANGO_DB_PASSWORD", ""),
-        "HOST": os.environ.get("DJANGO_DB_HOST", ""),
-        "PORT": os.environ.get("DJANGO_DB_PORT", ""),
+        "USER": DB_USER,
+        "PASSWORD": DB_PASSWORD,
+        "HOST": DB_HOST,
+        "PORT": DB_PORT,
+        "OPTIONS": DB_OPTIONS,
     }
 }
 
@@ -121,11 +154,28 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/4.2/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / "staticfiles"
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+    },
+}
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 PRIVATE_CREATOR_IDENTITY_ROOT = BASE_DIR / 'private_creator_identity'
 PRIVATE_PODCAST_MEDIA_ROOT = BASE_DIR / 'private_podcast_media'
+
+SECURE_SSL_REDIRECT = not DEBUG
+SECURE_HSTS_SECONDS = 31536000 if not DEBUG else 0
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+
+if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/4.2/ref/settings/#default-auto-field
