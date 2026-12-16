@@ -12,11 +12,14 @@ import wave
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.core.signing import Signer
 from django.http import Http404
 from django.test import Client, RequestFactory, TestCase, override_settings
 from django.utils import timezone
 
+from .management.commands.provision_configured_superadmin import _provision_superadmin
 from .media import media_file
 from .models import AccountSubscription, AdminManagedRecord, CountedStream, CreatorFollow, CreatorPayment, CreatorPayoutRequest, CreatorProfile, CreatorRecordLabel, ListenerAlbumSave, ListenerFollow, ListenerLibraryActivity, ListenerMix, ListenerNotification, ListenerPlaylist, ListenerPlaylistEntry, ListenerPodcastEpisodeSave, ListenerPodcastFollow, ListenerSearchCache, ListenerTrackAffinity, PlatformActivity, PlatformSettings, PodcastEpisode, PodcastShow, SongMetric, StudioAlbum, StudioSong, StudioSplitAgreement, StudioSplitShare, SubscriptionPayment, SubscriptionPlan, UserProfile
 from .payments import PaymentProviderError, _request, iotec_currency_matches
@@ -209,6 +212,44 @@ class AdminRoleAccessTests(TestCase):
         self.assertFalse(self.listener.__class__.objects.get(pk=self.listener.pk).groups.filter(
             name__startswith="scooobi-admin-"
         ).exists())
+
+
+@override_settings(SUPERADMIN_EMAIL="owner@example.com")
+class ConfiguredSuperadminProvisioningTests(TestCase):
+    def test_creates_configured_superadmin_and_sets_password(self):
+        user, created = _provision_superadmin("owner@example.com", "Strong-Admin-Pass-932!")
+
+        self.assertTrue(created)
+        self.assertEqual(user.email, "owner@example.com")
+        self.assertTrue(user.is_active)
+        self.assertTrue(user.is_staff)
+        self.assertTrue(user.is_superuser)
+        self.assertTrue(user.check_password("Strong-Admin-Pass-932!"))
+
+    def test_promotes_existing_account_and_resets_password(self):
+        User = get_user_model()
+        user = User.objects.create_user(
+            username="owner",
+            email="owner@example.com",
+            password="old-password-123",
+            is_active=False,
+        )
+
+        updated_user, created = _provision_superadmin("owner@example.com", "Strong-Admin-Pass-932!")
+
+        self.assertFalse(created)
+        self.assertEqual(updated_user.pk, user.pk)
+        self.assertTrue(updated_user.is_active)
+        self.assertTrue(updated_user.is_staff)
+        self.assertTrue(updated_user.is_superuser)
+        self.assertTrue(updated_user.check_password("Strong-Admin-Pass-932!"))
+
+    def test_command_refuses_local_sqlite_database(self):
+        with self.assertRaisesMessage(CommandError, "non-PostgreSQL"):
+            call_command(
+                "provision_configured_superadmin",
+                confirm_email="owner@example.com",
+            )
 
 
 @override_settings(SUPERADMIN_EMAIL="admin@example.com")
