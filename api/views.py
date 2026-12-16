@@ -19,6 +19,7 @@ from django.db.models import Q, Sum, Count, F, Prefetch
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.core.signing import Signer, BadSignature
+from django.middleware.csrf import get_token
 from django.core.files.uploadedfile import UploadedFile
 from django.core.exceptions import ObjectDoesNotExist
 import secrets
@@ -80,7 +81,7 @@ def health(request):
 @require_GET
 @ensure_csrf_cookie
 def csrf_token(request):
-    return JsonResponse({"csrf": "ok"})
+    return JsonResponse({"csrf": get_token(request)})
 
 
 @require_GET

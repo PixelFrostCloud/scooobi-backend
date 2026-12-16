@@ -14,7 +14,7 @@ from django.contrib.auth.models import Group
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.signing import Signer
 from django.http import Http404
-from django.test import RequestFactory, TestCase, override_settings
+from django.test import Client, RequestFactory, TestCase, override_settings
 from django.utils import timezone
 
 from .media import media_file
@@ -23,6 +23,38 @@ from .payments import PaymentProviderError, _request, iotec_currency_matches
 
 
 class ListenerSignupTests(TestCase):
+    @override_settings(CSRF_TRUSTED_ORIGINS=["https://www.scooobi.com"])
+    def test_listener_can_register_with_csrf_token_from_frontend_origin(self):
+        client = Client(enforce_csrf_checks=True)
+        origin = "https://www.scooobi.com"
+        csrf_response = client.get(
+            "/api/auth/csrf/",
+            secure=True,
+            HTTP_ORIGIN=origin,
+        )
+
+        self.assertEqual(csrf_response.status_code, 200)
+        self.assertIn("csrftoken", csrf_response.cookies)
+        csrf = csrf_response.json()["csrf"]
+        self.assertTrue(csrf)
+
+        response = client.post(
+            "/api/auth/register/",
+            data=json.dumps({
+                "email": "csrf-listener@example.com",
+                "password": "a-unique-listener-password",
+                "display_name": "CSRF Listener",
+                "date_of_birth": "2000-01-01",
+                "country": "Uganda",
+            }),
+            content_type="application/json",
+            secure=True,
+            HTTP_ORIGIN=origin,
+            HTTP_X_CSRFTOKEN=csrf,
+        )
+
+        self.assertEqual(response.status_code, 201)
+
     def test_listener_signup_saves_date_of_birth_and_country(self):
         response = self.client.post(
             "/api/auth/register/",
