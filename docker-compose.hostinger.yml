@@ -1,0 +1,63 @@
+services:
+  backend:
+    image: ghcr.io/pixelfrostcloud/scooobi-backend:latest
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set the existing Hostinger PostgreSQL DATABASE_URL}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}
+      DJANGO_DEBUG: "0"
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:?Set the temporary Hostinger hostname}
+      DJANGO_SUPERADMIN_EMAIL: ${DJANGO_SUPERADMIN_EMAIL:-}
+      FRONTEND_ORIGINS: ${FRONTEND_ORIGINS:?Set the temporary HTTPS frontend origin}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:?Set the temporary HTTPS frontend URL}
+    volumes:
+      - media_data:/app/media
+      - identity_data:/app/private_creator_identity
+      - podcast_data:/app/private_podcast_media
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/health/', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  frontend:
+    image: ghcr.io/pixelfrostcloud/scooobi:latest
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    network_mode: host
+    entrypoint: ["/bin/sh", "-c"]
+    command: >-
+      printf '%s\n' "$$DOMAIN {" 'encode zstd gzip' '@backend path /api/* /admin/* /media/*' 'handle @backend {' 'reverse_proxy 127.0.0.1:8000' '}' 'handle {' 'reverse_proxy 127.0.0.1:3000' '}' '}' > /tmp/Caddyfile &&
+      caddy run --config /tmp/Caddyfile --adapter caddyfile
+    environment:
+      DOMAIN: ${DOMAIN:?Set the temporary Hostinger hostname}
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+
+volumes:
+  media_data:
+  identity_data:
+  podcast_data:
+  caddy_data:
+  caddy_config:

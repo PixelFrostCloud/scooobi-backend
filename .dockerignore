@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+db.sqlite3
+media/
+private_creator_identity/
+private_podcast_media/
+staticfiles/
+.git/
