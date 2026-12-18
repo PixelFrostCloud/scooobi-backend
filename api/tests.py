@@ -1,3 +1,4 @@
+import importlib
 from io import BytesIO
 import json
 import struct
@@ -17,6 +18,7 @@ from django.core.management.base import CommandError
 from django.core.signing import Signer
 from django.http import Http404
 from django.test import Client, RequestFactory, TestCase, override_settings
+from django.urls import clear_url_caches, resolve
 from django.utils import timezone
 
 from .management.commands.provision_configured_superadmin import _provision_superadmin
@@ -2317,6 +2319,19 @@ class StudioSplitPayoutTests(TestCase):
 
 
 class MediaRangeTests(TestCase):
+    def test_media_route_is_available_with_debug_disabled(self):
+        import config.urls as project_urls
+
+        original_urlpatterns = project_urls.urlpatterns
+        try:
+            with override_settings(DEBUG=False):
+                importlib.reload(project_urls)
+                clear_url_caches()
+                self.assertIs(resolve("/media/music/covers/test.jpg").func, media_file)
+        finally:
+            project_urls.urlpatterns = original_urlpatterns
+            clear_url_caches()
+
     def test_video_range_requests_return_only_the_requested_bytes(self):
         with TemporaryDirectory() as media_root:
             video_path = Path(media_root) / "music" / "video" / "sample.mp4"

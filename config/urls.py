@@ -16,13 +16,10 @@ Including another URLconf
 """
 from django.contrib import admin
 from django.urls import include, path
-from django.conf import settings
 from api.media import media_file
 
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/', include('api.urls')),
+    path("media/<path:path>", media_file, name="media"),
 ]
-
-if settings.DEBUG:
-    urlpatterns += [path("media/<path:path>", media_file, name="dev-media")]
